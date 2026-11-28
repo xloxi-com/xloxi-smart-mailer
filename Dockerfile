@@ -11,7 +11,12 @@ WORKDIR /app
 
 # ---- Dependencies ----
 FROM base AS deps
+# Prisma schema must exist before npm ci when install hooks run generate.
 COPY package.json package-lock.json* ./
+COPY prisma ./prisma
+# Dummy URLs satisfy schema env() during generate — no DB connection needed.
+ENV DATABASE_URL="postgresql://prisma:prisma@127.0.0.1:5432/prisma?schema=public"
+ENV DIRECT_URL="postgresql://prisma:prisma@127.0.0.1:5432/prisma?schema=public"
 RUN npm ci
 
 # ---- Build ----
@@ -21,6 +26,9 @@ COPY . .
 
 ENV NODE_ENV=production
 ENV SHOPIFY_APP_SKIP_ENV_VALIDATION=1
+# Dummy URLs for prisma generate inside npm run build (no live DB in image build).
+ENV DATABASE_URL="postgresql://prisma:prisma@127.0.0.1:5432/prisma?schema=public"
+ENV DIRECT_URL="postgresql://prisma:prisma@127.0.0.1:5432/prisma?schema=public"
 
 RUN npx prisma generate
 RUN npm run build
