@@ -22,7 +22,6 @@ import {
   PRODUCT_SYNC_TICK_BUDGET_MS,
   fetchBulkOperation,
   fetchProductById,
-  fetchProductsCount,
   fetchProductsPage,
   parseBulkProductsJsonl,
   startProductsBulkQuery,
@@ -383,7 +382,7 @@ export async function runProductSyncTick(
   const maxUpserts = PRODUCT_SYNC_MAX_UPSERTS_PER_TICK;
   // Skip productsCount on the hot path — it was hanging first ticks on some shops.
   // Only count when we already know we might need bulk (resume with knownCount).
-  let count: number | null =
+  const count: number | null =
     typeof options.knownCount === "number" ? options.knownCount : null;
 
   // Resume or start bulk path for large catalogs / in-flight bulk ops.
