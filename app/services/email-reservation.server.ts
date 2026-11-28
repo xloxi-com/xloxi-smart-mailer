@@ -206,6 +206,7 @@ export async function reserveEmailBatch(
         }
 
         // Idempotent create by key (retry of same reservation).
+        // Never reuse terminal jobs — that re-activates acknowledged batches.
         const byKey = await tx.emailJob.findUnique({
           where: {
             shopId_idempotencyKey: {
@@ -216,12 +217,28 @@ export async function reserveEmailBatch(
           include: { products: { orderBy: { position: "asc" } } },
         });
         if (byKey) {
-          return {
-            status: "reserved" as const,
-            job: byKey,
-            reused: true,
-            startedNewCycle: false,
-          };
+          const terminal =
+            byKey.flowStatus === FlowBatchStatus.ACKNOWLEDGED ||
+            byKey.flowStatus === FlowBatchStatus.FAILED ||
+            byKey.flowStatus === FlowBatchStatus.CANCELLED ||
+            byKey.status === EmailJobStatus.ACCEPTED ||
+            byKey.status === EmailJobStatus.FAILED ||
+            byKey.status === EmailJobStatus.CANCELLED;
+          if (!terminal) {
+            return {
+              status: "reserved" as const,
+              job: byKey,
+              reused: true,
+              startedNewCycle: false,
+            };
+          }
+          // Free the unique key so a post-ack reservation can create a new job.
+          await tx.emailJob.update({
+            where: { id: byKey.id },
+            data: {
+              idempotencyKey: `${byKey.idempotencyKey}:done:${byKey.id}`,
+            },
+          });
         }
 
         const selection = await planCycleSelection(tx, {

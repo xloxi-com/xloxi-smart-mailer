@@ -60,6 +60,135 @@ async function removeRequestTag(
   }
 }
 
+async function removeStaleSelectionTags(
+  client: AdminGraphqlClient,
+  shopDomain: string,
+  customerGid: string,
+  tags: string[],
+): Promise<void> {
+  const stale = listCompletedSelectionTags(tags);
+  if (stale.length === 0) return;
+  try {
+    await tagsRemove(client, shopDomain, customerGid, stale);
+    logger.info("flow_stale_ready_tags_removed", {
+      shop: shopDomain,
+      customerGid,
+      removed: stale.length,
+    });
+  } catch (error) {
+    logger.warn("flow_stale_ready_tags_remove_failed", {
+      shop: shopDomain,
+      customerGid,
+      name: error instanceof Error ? error.name : "unknown",
+    });
+  }
+}
+
+function isTerminalFlowJob(job: {
+  flowStatus: string | null;
+  status: string;
+}): boolean {
+  return (
+    job.flowStatus === FlowBatchStatus.ACKNOWLEDGED ||
+    job.flowStatus === FlowBatchStatus.FAILED ||
+    job.flowStatus === FlowBatchStatus.CANCELLED ||
+    job.status === EmailJobStatus.ACCEPTED ||
+    job.status === EmailJobStatus.FAILED ||
+    job.status === EmailJobStatus.CANCELLED
+  );
+}
+
+/**
+ * When Shopify Flow has written processed_batch_id (often equal to pending),
+ * finalize the EmailJob even if local processedBatchId was already mirrored.
+ * Also repairs jobs stuck READY/PENDING with acknowledgedAt set.
+ */
+async function reconcileProcessedBatchAcknowledgement(options: {
+  client: AdminGraphqlClient;
+  shopDomain: string;
+  shopId: string;
+  customerGid: string;
+  subscriberId: string;
+  intervalDays: number;
+  processedBatchId: string | null;
+  pendingBatchIdLocal: string | null;
+  processedBatchIdLocal: string | null;
+  tags: string[];
+}): Promise<FlowSelectionResult | null> {
+  const processedId = options.processedBatchId?.trim() || null;
+  if (!processedId) return null;
+
+  const job = await prisma.emailJob.findFirst({
+    where: {
+      id: processedId,
+      shopId: options.shopId,
+      subscriberId: options.subscriberId,
+    },
+    select: {
+      id: true,
+      flowStatus: true,
+      status: true,
+      acknowledgedAt: true,
+    },
+  });
+
+  if (!job) {
+    if (processedId !== options.processedBatchIdLocal) {
+      await prisma.subscriber.update({
+        where: { id: options.subscriberId },
+        data: {
+          processedBatchId: processedId,
+          pendingBatchId: null,
+          lastProcessedAt: new Date(),
+        },
+      });
+      logger.warn("flow_ack_unknown_batch", {
+        shop: options.shopDomain,
+        customerGid: options.customerGid,
+        processedId,
+      });
+    }
+    await removeStaleSelectionTags(
+      options.client,
+      options.shopDomain,
+      options.customerGid,
+      options.tags,
+    );
+    return null;
+  }
+
+  const needsAck = !isTerminalFlowJob(job);
+  const mirrorLag =
+    options.processedBatchIdLocal !== processedId ||
+    options.pendingBatchIdLocal === processedId;
+
+  if (!needsAck && !mirrorLag && !hasReadyTag(options.tags)) {
+    return null;
+  }
+
+  if (needsAck || mirrorLag) {
+    const ack = await acknowledgeFlowBatch({
+      shopId: options.shopId,
+      subscriberId: options.subscriberId,
+      batchId: processedId,
+      intervalDays: options.intervalDays,
+      client: options.client,
+      shopDomain: options.shopDomain,
+      customerGid: options.customerGid,
+      selectionTags: options.tags,
+    });
+    return ack.status === "acknowledged" ? ack : null;
+  }
+
+  await removeStaleSelectionTags(
+    options.client,
+    options.shopDomain,
+    options.customerGid,
+    options.tags,
+  );
+  return null;
+}
+
 /**
  * Process a customer update for Flow request / acknowledgement.
  * Guarded against recursion: ignores events that only contain our write-back tags
@@ -110,69 +239,54 @@ export async function processCustomerFlowUpdate(options: {
   }
 
   // Sync metafield mirrors locally (acknowledgement path).
-  const processedId = snapshot.metafields.processedBatchId;
-  if (processedId && processedId !== subscriber.processedBatchId) {
-    const matchesPending =
-      subscriber.pendingBatchId != null &&
-      processedId === subscriber.pendingBatchId;
-    const ackableJob = await prisma.emailJob.findFirst({
-      where: {
-        id: processedId,
-        shopId: options.shopId,
-        subscriberId: subscriber.id,
-      },
-      select: { id: true, flowStatus: true },
-    });
-
-    if (matchesPending || ackableJob) {
-      const ack = await acknowledgeFlowBatch({
-        shopId: options.shopId,
-        subscriberId: subscriber.id,
-        batchId: processedId,
-        intervalDays: options.intervalDays,
-        client: options.client,
-        shopDomain: options.shopDomain,
-        customerGid: options.customerGid,
-      });
-      if (ack.status === "acknowledged") {
-        // Continue only if a fresh request tag is also present.
-        if (!hasRequestTag(snapshot.tags)) {
-          return ack;
-        }
-      }
-    } else {
-      // Unknown processed id — mirror only; do not auto-retry.
-      await prisma.subscriber.update({
-        where: { id: subscriber.id },
-        data: {
-          processedBatchId: processedId,
-          lastProcessedAt: snapshot.metafields.lastProcessedAt
-            ? new Date(snapshot.metafields.lastProcessedAt)
-            : new Date(),
-        },
-      });
-      logger.warn("flow_ack_unknown_batch", {
-        shop: options.shopDomain,
-        customerGid: options.customerGid,
-        processedId,
-      });
-    }
+  // Must run even when local processedBatchId already matches — jobs can remain
+  // READY/PENDING with acknowledgedAt after a prior partial / re-activated batch.
+  const reconciled = await reconcileProcessedBatchAcknowledgement({
+    client: options.client,
+    shopDomain: options.shopDomain,
+    shopId: options.shopId,
+    customerGid: options.customerGid,
+    subscriberId: subscriber.id,
+    intervalDays: options.intervalDays,
+    processedBatchId: snapshot.metafields.processedBatchId,
+    pendingBatchIdLocal: subscriber.pendingBatchId,
+    processedBatchIdLocal: subscriber.processedBatchId,
+    tags: snapshot.tags,
+  });
+  if (reconciled && !hasRequestTag(snapshot.tags)) {
+    return reconciled;
   }
 
   if (!hasRequestTag(snapshot.tags)) {
     return { status: "skipped", reason: "no_request_tag" };
   }
 
-  // Refresh subscriber after possible ack updates.
+  // Refresh subscriber + Shopify snapshot after possible ack / tag cleanup.
   const current = await prisma.subscriber.findUniqueOrThrow({
     where: { id: subscriber.id },
   });
+  const liveSnapshot =
+    reconciled != null
+      ? ((await fetchCustomerFlowSnapshot(
+          options.client,
+          options.shopDomain,
+          options.customerGid,
+        )) ?? snapshot)
+      : snapshot;
 
-  // Recursion guard: already ready with pending batch matching metafield.
+  const shopifyPending = liveSnapshot.metafields.pendingBatchId;
+  const shopifyProcessed = liveSnapshot.metafields.processedBatchId;
+  const flowAlreadyAcked =
+    Boolean(shopifyProcessed) &&
+    Boolean(shopifyPending) &&
+    shopifyProcessed === shopifyPending;
+
+  // Recursion guard: in-flight READY only when Flow has NOT acknowledged yet.
   if (
-    hasReadyTag(snapshot.tags) &&
-    snapshot.metafields.pendingBatchId &&
-    current.pendingBatchId === snapshot.metafields.pendingBatchId
+    !flowAlreadyAcked &&
+    hasReadyTag(liveSnapshot.tags) &&
+    shopifyPending &&
+    current.pendingBatchId === shopifyPending
   ) {
     await removeRequestTag(
       options.client,
@@ -181,11 +295,11 @@ export async function processCustomerFlowUpdate(options: {
     );
     logger.info("flow_selection_reuse_ready", {
       shop: options.shopDomain,
-      batchId: snapshot.metafields.pendingBatchId,
+      batchId: shopifyPending,
     });
     return {
       status: "ready",
-      batchId: snapshot.metafields.pendingBatchId,
+      batchId: shopifyPending,
       productCount: 0,
       reused: true,
     };
@@ -199,7 +313,7 @@ export async function processCustomerFlowUpdate(options: {
     return { status: "skipped", reason: "automation_disabled" };
   }
 
-  if (!isSubscribed(snapshot.marketingState)) {
+  if (!isSubscribed(liveSnapshot.marketingState)) {
     await removeRequestTag(
       options.client,
       options.shopDomain,
@@ -256,10 +370,12 @@ export async function processCustomerFlowUpdate(options: {
     });
   }
 
+  // Include processedBatchId so a new batch is reserved after ack instead of
+  // re-activating the terminal EmailJob via the same idempotency key.
   const slotKey =
     current.nextEmailAt?.toISOString() ??
     (hasCompletedSend ? "retry" : "first");
-  const idempotencyKey = `flow:${current.id}:${slotKey}`;
+  const idempotencyKey = `flow:${current.id}:${slotKey}:${current.processedBatchId ?? "none"}`;
 
   const reserved = await reserveEmailBatch({
     shopId: options.shopId,
@@ -288,6 +404,22 @@ export async function processCustomerFlowUpdate(options: {
   const reused =
     reserved.status === "active_job_exists" ||
     (reserved.status === "reserved" && reserved.reused);
+
+  // Never re-activate a terminal / already-acknowledged job.
+  if (isTerminalFlowJob(job)) {
+    logger.warn("flow_selection_terminal_job_reserved", {
+      shop: options.shopDomain,
+      batchId: job.id,
+      flowStatus: job.flowStatus,
+      status: job.status,
+    });
+    await removeRequestTag(
+      options.client,
+      options.shopDomain,
+      options.customerGid,
+    );
+    return { status: "failed", reason: "terminal_job_reused" };
+  }
 
   // Reuse an in-flight READY batch only (never ACKNOWLEDGED — that needs a new pick).
   if (job.flowStatus === FlowBatchStatus.READY) {
@@ -357,7 +489,7 @@ export async function processCustomerFlowUpdate(options: {
     }
 
     // Ensure ready tag is present for Flow B, then clear request.
-    if (!hasReadyTag(snapshot.tags)) {
+    if (!hasReadyTag(liveSnapshot.tags)) {
       await tagsAdd(
         options.client,
         options.shopDomain,
@@ -453,7 +585,7 @@ export async function processCustomerFlowUpdate(options: {
       throw new Error("selected_products_missing_handles");
     }
 
-    const previousSelectionTags = listCompletedSelectionTags(snapshot.tags);
+    const previousSelectionTags = listCompletedSelectionTags(liveSnapshot.tags);
     if (previousSelectionTags.length > 0) {
       await tagsRemove(
         options.client,
@@ -581,6 +713,8 @@ export async function acknowledgeFlowBatch(options: {
   client?: AdminGraphqlClient;
   shopDomain?: string;
   customerGid?: string;
+  /** Optional current customer tags for stale xloxi-ready / pick cleanup. */
+  selectionTags?: string[];
 }): Promise<FlowSelectionResult> {
   const job = await prisma.emailJob.findFirst({
     where: {
@@ -622,6 +756,23 @@ export async function acknowledgeFlowBatch(options: {
             : nextAt,
       },
     });
+    if (options.client && options.shopDomain && options.customerGid) {
+      let tags = options.selectionTags;
+      if (!tags) {
+        const snap = await fetchCustomerFlowSnapshot(
+          options.client,
+          options.shopDomain,
+          options.customerGid,
+        );
+        tags = snap?.tags ?? [];
+      }
+      await removeStaleSelectionTags(
+        options.client,
+        options.shopDomain,
+        options.customerGid,
+        tags,
+      );
+    }
     logger.info("flow_batch_ack_repair", {
       shopId: options.shopId,
       batchId: job.id,
@@ -634,7 +785,7 @@ export async function acknowledgeFlowBatch(options: {
       where: { id: job.id },
       data: {
         flowStatus: FlowBatchStatus.ACKNOWLEDGED,
-        acknowledgedAt: now,
+        acknowledgedAt: job.acknowledgedAt ?? now,
         status: EmailJobStatus.ACCEPTED,
         completedAt: job.completedAt ?? now,
         providerName: "shopify_messaging",
@@ -688,6 +839,22 @@ export async function acknowledgeFlowBatch(options: {
         name: error instanceof Error ? error.name : "unknown",
       });
     }
+
+    let tags = options.selectionTags;
+    if (!tags) {
+      const snap = await fetchCustomerFlowSnapshot(
+        options.client,
+        options.shopDomain,
+        options.customerGid,
+      );
+      tags = snap?.tags ?? [];
+    }
+    await removeStaleSelectionTags(
+      options.client,
+      options.shopDomain,
+      options.customerGid,
+      tags,
+    );
   }
 
   // Note: acknowledgement ≠ confirmed email delivery.
@@ -753,7 +920,7 @@ export async function tagDueSubscribersWithRequest(options: {
 /**
  * Safe single-customer Flow test: tags one subscriber with xloxi-request and
  * runs selection. Does not bulk-tag, does not toggle shop automation, and does
- * not reset product history.
+ * not reset product / subject history.
  */
 export async function runSafeSingleCustomerFlowTest(options: {
   client: AdminGraphqlClient;
@@ -767,15 +934,33 @@ export async function runSafeSingleCustomerFlowTest(options: {
   ok: boolean;
   flow: FlowSelectionResult;
   customerGid: string;
+  reconciled?: FlowSelectionResult | null;
 }> {
   const subscriber = await prisma.subscriber.findFirstOrThrow({
     where: { id: options.subscriberId, shopId: options.shopId },
   });
 
+  const intervalDays = options.intervalDays ?? 3;
+
   logger.info("flow_single_customer_test_start", {
     shop: options.shopDomain,
     subscriberId: subscriber.id,
     customerGid: subscriber.shopifyCustomerGid,
+  });
+
+  // First pass: reconcile stale READY/PENDING batches that Flow already
+  // acknowledged (pending == processed) and clear leftover xloxi-ready tags.
+  const reconciled = await processCustomerFlowUpdate({
+    client: options.client,
+    shopDomain: options.shopDomain,
+    shopId: options.shopId,
+    customerGid: subscriber.shopifyCustomerGid,
+    intervalDays,
+    productsPerEmail: options.productsPerEmail ?? 4,
+    inStockOnly: options.inStockOnly !== false,
+    automationEnabled: false,
+    testMode: true,
+    forceProcess: true,
   });
 
   await tagsAdd(
@@ -790,7 +975,7 @@ export async function runSafeSingleCustomerFlowTest(options: {
     shopDomain: options.shopDomain,
     shopId: options.shopId,
     customerGid: subscriber.shopifyCustomerGid,
-    intervalDays: options.intervalDays ?? 3,
+    intervalDays,
     productsPerEmail: options.productsPerEmail ?? 4,
     inStockOnly: options.inStockOnly !== false,
     automationEnabled: false,
@@ -802,11 +987,13 @@ export async function runSafeSingleCustomerFlowTest(options: {
     shop: options.shopDomain,
     subscriberId: subscriber.id,
     status: flow.status,
+    reconciled: reconciled.status,
   });
 
   return {
-    ok: flow.status === "ready" || flow.status === "acknowledged",
+    ok: flow.status === "ready",
     flow,
     customerGid: subscriber.shopifyCustomerGid,
+    reconciled,
   };
 }
