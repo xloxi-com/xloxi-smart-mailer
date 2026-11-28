@@ -40,11 +40,19 @@ export function isXloxiAutomationTag(tag: string): boolean {
   );
 }
 
+/** Ready + pick tags — remove only when replacing with a new batch. */
 export function listCompletedSelectionTags(tags: string[]): string[] {
   return tags.filter((tag) => {
     const t = tag.trim().toLowerCase();
     return t === XLOXI_TAG_READY || t.startsWith(XLOXI_TAG_PICK_PREFIX);
   });
+}
+
+/** Pick tags only — keep these through Flow acknowledgement so Messaging can render. */
+export function listPickTags(tags: string[]): string[] {
+  return tags.filter((tag) =>
+    tag.trim().toLowerCase().startsWith(XLOXI_TAG_PICK_PREFIX),
+  );
 }
 
 export function hasRequestTag(tags: string[]): boolean {

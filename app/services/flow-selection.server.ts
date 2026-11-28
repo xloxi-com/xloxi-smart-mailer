@@ -60,23 +60,26 @@ async function removeRequestTag(
   }
 }
 
-async function removeStaleSelectionTags(
+/**
+ * After Flow acknowledgement, remove only xloxi-ready.
+ * Keep xloxi-pick:* until the next batch prepare — Messaging Liquid reads
+ * those tags while rendering; stripping them early yields fallback content.
+ */
+async function removeReadyTagAfterAck(
   client: AdminGraphqlClient,
   shopDomain: string,
   customerGid: string,
   tags: string[],
 ): Promise<void> {
-  const stale = listCompletedSelectionTags(tags);
-  if (stale.length === 0) return;
+  if (!hasReadyTag(tags)) return;
   try {
-    await tagsRemove(client, shopDomain, customerGid, stale);
-    logger.info("flow_stale_ready_tags_removed", {
+    await tagsRemove(client, shopDomain, customerGid, [XLOXI_TAG_READY]);
+    logger.info("flow_ready_tag_removed_after_ack", {
       shop: shopDomain,
       customerGid,
-      removed: stale.length,
     });
   } catch (error) {
-    logger.warn("flow_stale_ready_tags_remove_failed", {
+    logger.warn("flow_ready_tag_remove_failed", {
       shop: shopDomain,
       customerGid,
       name: error instanceof Error ? error.name : "unknown",
@@ -148,7 +151,7 @@ async function reconcileProcessedBatchAcknowledgement(options: {
         processedId,
       });
     }
-    await removeStaleSelectionTags(
+    await removeReadyTagAfterAck(
       options.client,
       options.shopDomain,
       options.customerGid,
@@ -180,7 +183,7 @@ async function reconcileProcessedBatchAcknowledgement(options: {
     return ack.status === "acknowledged" ? ack : null;
   }
 
-  await removeStaleSelectionTags(
+  await removeReadyTagAfterAck(
     options.client,
     options.shopDomain,
     options.customerGid,
@@ -585,6 +588,7 @@ export async function processCustomerFlowUpdate(options: {
       throw new Error("selected_products_missing_handles");
     }
 
+    // Replace prior picks/ready only when preparing this new batch — not on ack.
     const previousSelectionTags = listCompletedSelectionTags(liveSnapshot.tags);
     if (previousSelectionTags.length > 0) {
       await tagsRemove(
@@ -611,7 +615,7 @@ export async function processCustomerFlowUpdate(options: {
       staggerInitial: false,
     });
 
-    // Write subject_id BEFORE xloxi-ready so Flow can branch to one Messaging template.
+    // All four picks + subject metafields must exist BEFORE xloxi-ready.
     await setCustomerXloxiMetafields(
       options.client,
       options.shopDomain,
@@ -713,7 +717,7 @@ export async function acknowledgeFlowBatch(options: {
   client?: AdminGraphqlClient;
   shopDomain?: string;
   customerGid?: string;
-  /** Optional current customer tags for stale xloxi-ready / pick cleanup. */
+  /** Optional current customer tags — only xloxi-ready is removed on ack. */
   selectionTags?: string[];
 }): Promise<FlowSelectionResult> {
   const job = await prisma.emailJob.findFirst({
@@ -766,7 +770,7 @@ export async function acknowledgeFlowBatch(options: {
         );
         tags = snap?.tags ?? [];
       }
-      await removeStaleSelectionTags(
+      await removeReadyTagAfterAck(
         options.client,
         options.shopDomain,
         options.customerGid,
@@ -849,7 +853,8 @@ export async function acknowledgeFlowBatch(options: {
       );
       tags = snap?.tags ?? [];
     }
-    await removeStaleSelectionTags(
+    // Do NOT remove xloxi-pick:* here — Messaging may still be rendering.
+    await removeReadyTagAfterAck(
       options.client,
       options.shopDomain,
       options.customerGid,

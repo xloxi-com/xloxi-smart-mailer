@@ -7,10 +7,12 @@ export function buildMessagingLiquidTemplate(options?: {
 }): string {
   const openTracking = options?.includeOpenTracking !== false;
 
+  // Avoid {% continue %}/{% break %} — some Messaging Liquid runtimes omit them
+  // and can skip product cells (fallback “No products selected”).
   return `{% comment %}
   XLOXI Smart Mailer — Shopify Messaging product block
-  Paste into the Shopify Messaging email editor (Custom Liquid).
-  Products are selected via customer tags: xloxi-pick:PRODUCT_HANDLE
+  Paste the SAME Liquid into every subject campaign (01–20).
+  Products come from customer tags xloxi-pick:PRODUCT_HANDLE (kept after ack).
 {% endcomment %}
 ${openTracking ? `{{ open_tracking }}
 ` : ""}{% assign xloxi_handles = "" %}
@@ -53,30 +55,36 @@ ${openTracking ? `{{ open_tracking }}
     <tr>
     {% assign shown = 0 %}
     {% for handle in handle_list %}
-      {% if shown >= 6 %}{% break %}{% endif %}
-      {% assign handle = handle | strip %}
-      {% if handle == blank %}{% continue %}{% endif %}
-      {% assign product = all_products[handle] %}
-      {% if product == blank %}{% continue %}{% endif %}
+      {% if shown < 4 %}
+        {% assign handle = handle | strip %}
+        {% if handle != blank %}
+          {% assign product = all_products[handle] %}
+          {% if product != blank %}
+            {% if shown == 2 %}
+              </tr><tr>
+            {% endif %}
 
-      {% if shown == 2 or shown == 4 %}
-        </tr><tr>
-      {% endif %}
+            <td class="xloxi-cell">
+              <div class="xloxi-card">
+                {% if product.featured_image %}
+                  <a href="{{ product.url }}">
+                    <img class="xloxi-img" src="{{ product.featured_image | image_url: width: 480 }}" alt="{{ product.title | escape }}" />
+                  </a>
+                {% elsif product.images.first %}
+                  <a href="{{ product.url }}">
+                    <img class="xloxi-img" src="{{ product.images.first | image_url: width: 480 }}" alt="{{ product.title | escape }}" />
+                  </a>
+                {% endif %}
+                <p class="xloxi-title">{{ product.title }}</p>
+                <p class="xloxi-price">{{ product.price | money }}</p>
+                <a class="xloxi-btn" href="{{ product.url }}">SHOP NOW</a>
+              </div>
+            </td>
 
-      <td class="xloxi-cell">
-        <div class="xloxi-card">
-          {% if product.featured_image %}
-            <a href="{{ product.url }}">
-              <img class="xloxi-img" src="{{ product.featured_image | image_url: width: 480 }}" alt="{{ product.title | escape }}" />
-            </a>
+            {% assign shown = shown | plus: 1 %}
           {% endif %}
-          <p class="xloxi-title">{{ product.title }}</p>
-          <p class="xloxi-price">{{ product.price | money }}</p>
-          <a class="xloxi-btn" href="{{ product.url }}">SHOP NOW</a>
-        </div>
-      </td>
-
-      {% assign shown = shown | plus: 1 %}
+        {% endif %}
+      {% endif %}
     {% endfor %}
     </tr>
   </table>
