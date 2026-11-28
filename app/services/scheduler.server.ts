@@ -21,6 +21,7 @@ import {
   type WorkerMetrics,
 } from "./job-queue.server";
 import { tagDueSubscribersWithRequest } from "./flow-selection.server";
+import { SCHEDULE_WEEKDAYS_UTC } from "./consent.server";
 
 export const DEFAULT_INTERVAL_HOURS = 72;
 export const SCHEDULER_TICK_MINUTES = 5;
@@ -90,6 +91,17 @@ async function scheduleShop(options: {
     errors: 0,
   };
 
+  // Align with Workflow A (Mon/Thu UTC). Daily Hobby crons must not tag
+  // mid-week and create unintended Messaging sends.
+  const weekday = options.now.getUTCDay();
+  if (!(SCHEDULE_WEEKDAYS_UTC as readonly number[]).includes(weekday)) {
+    logger.info("scheduler_skipped_off_mon_thu", {
+      shop: options.shop.shopDomain,
+      weekday,
+    });
+    return result;
+  }
+
   const limit = Math.min(100, Math.max(1, settings.maxEmailsPerRun ?? 50));
 
   const dueCount = await prisma.subscriber.count({
@@ -118,6 +130,17 @@ async function scheduleShop(options: {
     });
     result.reserved = tagged.tagged;
     result.skippedIneligible = tagged.skipped;
+    // Overflow beyond this tick (and beyond Flow's 100 Get-customer cap)
+    // is picked up on the next Mon/Thu scheduler run (ordered by nextEmailAt).
+    if (dueCount > tagged.tagged) {
+      result.skippedLimit = dueCount - tagged.tagged;
+      logger.info("scheduler_overflow_deferred", {
+        shop: options.shop.shopDomain,
+        dueFound: dueCount,
+        tagged: tagged.tagged,
+        deferred: result.skippedLimit,
+      });
+    }
   } catch (error) {
     result.errors += 1;
     logger.error("scheduler_tag_failed", {

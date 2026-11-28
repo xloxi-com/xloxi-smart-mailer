@@ -93,8 +93,9 @@ export function computeStaggerMinutes(
   shopifyCustomerGid: string,
   intervalDays: number,
 ): number {
-  // Cap to 4h regardless of intervalDays — Mon/Thu slots own the cadence.
-  const windowMinutes = Math.min(4 * 60, Math.max(intervalDays, 1) * 24 * 60);
+  // Stay inside the Mon/Thu 14:00 UTC hour (0–59m) so first-send never
+  // slides past the Flow Workflow A window into a missed slot day.
+  const windowMinutes = Math.min(60, Math.max(intervalDays, 1) * 24 * 60);
   let hash = 0;
   const key = `${shopId}:${shopifyCustomerGid}`;
   for (let i = 0; i < key.length; i++) {

@@ -26,15 +26,15 @@ describe("Mon/Thu Flow schedule", () => {
     expect(next.getUTCDay()).toBe(1);
   });
 
-  it("does not push first-send stagger across multiple days", () => {
+  it("keeps first-send stagger on the same Mon/Thu as Workflow A", () => {
     const mins = computeStaggerMinutes(
       "shop",
       "gid://shopify/Customer/stagger",
       7,
     );
-    expect(mins).toBeLessThan(4 * 60);
+    expect(mins).toBeLessThan(60);
 
-    const now = new Date("2026-01-05T10:00:00.000Z"); // Monday before slot
+    const now = new Date("2026-01-05T10:00:00.000Z"); // Monday before 14:00
     const first = calculateNextEmailAt({
       shopId: "shop",
       shopifyCustomerGid: "gid://shopify/Customer/stagger",
@@ -42,9 +42,8 @@ describe("Mon/Thu Flow schedule", () => {
       now,
       staggerInitial: true,
     });
-    // Still Monday or next scheduled day within a week — never +7 full days of hash
-    const diffDays =
-      (first.getTime() - now.getTime()) / (24 * 60 * 60 * 1000);
-    expect(diffDays).toBeLessThan(7);
+    expect(first.getUTCDay()).toBe(1);
+    expect(first.getUTCHours()).toBe(SCHEDULE_HOUR_UTC);
+    expect(first.getUTCMinutes()).toBeLessThan(60);
   });
 });

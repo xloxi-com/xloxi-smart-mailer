@@ -5,6 +5,10 @@
     {
       "path": "/api/jobs/webhooks",
       "schedule": "0 12 * * *"
+    },
+    {
+      "path": "/api/jobs/scheduler",
+      "schedule": "30 14 * * *"
     }
   ]
 }

@@ -75,11 +75,11 @@ describe("consent helpers", () => {
     ).toBe(false);
   });
 
-  it("staggers first-send within a few hours, not multi-day", () => {
+  it("staggers first-send within the Mon/Thu hour, not multi-day", () => {
     const a = computeStaggerMinutes("shop1", "gid://shopify/Customer/1", 3);
     const b = computeStaggerMinutes("shop1", "gid://shopify/Customer/2", 3);
     expect(a).toBeGreaterThanOrEqual(0);
-    expect(a).toBeLessThan(4 * 60);
+    expect(a).toBeLessThan(60);
     expect(typeof b).toBe("number");
   });
 
