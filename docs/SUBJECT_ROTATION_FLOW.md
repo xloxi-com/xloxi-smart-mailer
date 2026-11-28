@@ -47,10 +47,15 @@ After conditions (ready tag + SUBSCRIBED):
    so a missing/unknown key still sends **exactly one** email.
 5. **After the condition tree (shared path):**  
    - Update metafield `xloxi.processed_batch_id` = `xloxi.pending_batch_id`  
-   - Remove tag `xloxi-ready`
+   - Remove tag `xloxi-ready` **only** (do **not** remove `xloxi-pick:*` tags — Messaging
+     Liquid needs them while rendering; XLOXI replaces picks on the next batch)
 
 > Critical: do **not** place multiple Send marketing email actions on the same
 > unconditional path. Use mutually exclusive Then branches so one batch = one email.
+
+> Critical: every subject campaign (01–20) must use the **same** Custom Liquid from
+> App → Shopify Messaging. If Subject 01 shows “No products selected” while 02 works,
+> re-paste the shared Liquid into campaign 01.
 
 ### Messaging campaigns to create
 
