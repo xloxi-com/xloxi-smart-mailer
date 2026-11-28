@@ -78,26 +78,29 @@ export async function commitProductHistoryAfterAcceptance(
   let written = 0;
 
   for (const productId of options.productIds) {
-    try {
-      await tx.productHistory.create({
-        data: {
+    // Upsert — interactive Postgres transactions abort on thrown unique conflicts.
+    const row = await tx.productHistory.upsert({
+      where: {
+        shopId_subscriberId_productId_cycleNumber: {
           shopId: options.shopId,
           subscriberId: options.subscriberId,
           productId,
           cycleNumber: options.cycleNumber,
-          emailJobId: options.emailJobId,
-          sentAt,
         },
-      });
-      written += 1;
-    } catch (error) {
-      // Unique violation → already recorded (retry-safe); keep going.
-      const code =
-        error && typeof error === "object" && "code" in error
-          ? String((error as { code: string }).code)
-          : "";
-      if (code !== "P2002") throw error;
-    }
+      },
+      create: {
+        shopId: options.shopId,
+        subscriberId: options.subscriberId,
+        productId,
+        cycleNumber: options.cycleNumber,
+        emailJobId: options.emailJobId,
+        sentAt,
+      },
+      update: {
+        emailJobId: options.emailJobId,
+      },
+    });
+    if (row) written += 1;
   }
 
   return written;

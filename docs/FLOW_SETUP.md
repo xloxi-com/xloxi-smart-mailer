@@ -23,6 +23,7 @@ Create via **Shopify Flow Integration → Test integration (metafields)** in the
 | `processed_batch_id` | Single line text | Flow acknowledgement after Messaging action |
 | `last_processed_at` | Date and time | Last acknowledgement time |
 | `next_selection_at` | Date and time | Next eligible selection time |
+| `subject_id` | Single line text | Flow key for Messaging subject campaign (`01`…`20`) — see `SUBJECT_ROTATION_FLOW.md` |
 
 ## Workflow A — Request selection
 
@@ -40,11 +41,14 @@ XLOXI receives `customers/update`, verifies consent, reserves **4** in-stock pro
 1. **Trigger:** Customer tags added.
 2. **Condition:** Newly added tags contain `xloxi-ready`.
 3. **Condition:** Marketing consent is **Subscribed**.
-4. **Action:** Shopify Messaging → **Send marketing email** (use the Custom Liquid from the Messaging page).
+4. **Condition tree on** `xloxi.subject_id` (`01`…`20`) → **exactly one** Shopify Messaging
+   “Send marketing email” action (static subject per campaign). See `SUBJECT_ROTATION_FLOW.md`.
+   Do **not** put multiple Send actions on the same unconditional path.
 5. **Action:** Update customer metafield `xloxi.processed_batch_id` to the value of `xloxi.pending_batch_id`.
 6. **Action:** Remove customer tag `xloxi-ready`.
 
 Keep `xloxi-pick:*` tags stable until Messaging has rendered the email. Do not treat acknowledgement as delivery confirmation.
+Manage subject copy in **App → Email Subjects**.
 
 ## Recursion / duplicates
 

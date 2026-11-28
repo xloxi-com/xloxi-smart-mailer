@@ -33,6 +33,10 @@ import {
   pickTagForHandle,
 } from "./flow-tags.server";
 import { calculateNextEmailAt } from "./consent.server";
+import {
+  commitSubjectHistoryAfterAck,
+  selectNextEmailSubject,
+} from "./subject-rotation.server";
 
 export type FlowSelectionResult =
   | { status: "skipped"; reason: string }
@@ -285,11 +289,82 @@ export async function processCustomerFlowUpdate(options: {
     reserved.status === "active_job_exists" ||
     (reserved.status === "reserved" && reserved.reused);
 
-  // If an active job is already FLOW_READY, just clean request tag.
-  if (
-    job.flowStatus === FlowBatchStatus.READY ||
-    job.flowStatus === FlowBatchStatus.ACKNOWLEDGED
-  ) {
+  // Reuse an in-flight READY batch only (never ACKNOWLEDGED — that needs a new pick).
+  if (job.flowStatus === FlowBatchStatus.READY) {
+    // Backfill subject for older READY batches created before subject rotation.
+    if (!job.selectedSubjectFlowKey) {
+      const subject = await prisma.$transaction(async (tx) => {
+        const selected = await selectNextEmailSubject(tx, {
+          shopId: options.shopId,
+          subscriberId: current.id,
+          subjectCycleNumber: current.subjectCycleNumber,
+        });
+        if (!selected) return null;
+        await tx.emailJob.update({
+          where: { id: job.id },
+          data: {
+            selectedSubjectId: selected.id,
+            selectedSubjectFlowKey: selected.flowKey,
+            selectedSubjectLine: selected.subjectLine,
+            selectedSubjectCycleNumber: selected.cycleNumber,
+          },
+        });
+        if (selected.startedNewCycle) {
+          await tx.subscriber.update({
+            where: { id: current.id },
+            data: { subjectCycleNumber: selected.cycleNumber },
+          });
+        }
+        return selected;
+      });
+      if (subject) {
+        await setCustomerXloxiMetafields(
+          options.client,
+          options.shopDomain,
+          options.customerGid,
+          [
+            {
+              key: XLOXI_METAFIELD_KEYS.subjectId,
+              type: "single_line_text_field",
+              value: subject.flowKey,
+            },
+            {
+              key: XLOXI_METAFIELD_KEYS.pendingBatchId,
+              type: "single_line_text_field",
+              value: job.id,
+            },
+          ],
+        );
+      }
+    } else {
+      await setCustomerXloxiMetafields(
+        options.client,
+        options.shopDomain,
+        options.customerGid,
+        [
+          {
+            key: XLOXI_METAFIELD_KEYS.subjectId,
+            type: "single_line_text_field",
+            value: job.selectedSubjectFlowKey,
+          },
+          {
+            key: XLOXI_METAFIELD_KEYS.pendingBatchId,
+            type: "single_line_text_field",
+            value: job.id,
+          },
+        ],
+      );
+    }
+
+    // Ensure ready tag is present for Flow B, then clear request.
+    if (!hasReadyTag(snapshot.tags)) {
+      await tagsAdd(
+        options.client,
+        options.shopDomain,
+        options.customerGid,
+        [XLOXI_TAG_READY],
+      );
+    }
     await removeRequestTag(
       options.client,
       options.shopDomain,
@@ -304,6 +379,9 @@ export async function processCustomerFlowUpdate(options: {
   }
 
   try {
+    let selectedSubjectFlowKey: string | null = job.selectedSubjectFlowKey;
+    let selectedSubjectLine: string | null = job.selectedSubjectLine;
+
     await prisma.$transaction(async (tx) => {
       await commitProductHistoryAfterAcceptance(tx, {
         shopId: options.shopId,
@@ -313,6 +391,36 @@ export async function processCustomerFlowUpdate(options: {
         productIds: job.products.map((p) => p.productId),
       });
 
+      // Reuse subject already stored on an active job; otherwise rotate.
+      let subjectId = job.selectedSubjectId;
+      let subjectFlowKey = job.selectedSubjectFlowKey;
+      let subjectLine = job.selectedSubjectLine;
+      let subjectCycle = job.selectedSubjectCycleNumber;
+
+      if (!subjectId || !subjectFlowKey) {
+        const subject = await selectNextEmailSubject(tx, {
+          shopId: options.shopId,
+          subscriberId: current.id,
+          subjectCycleNumber: current.subjectCycleNumber,
+        });
+        if (!subject) {
+          throw new Error("no_enabled_email_subjects");
+        }
+        subjectId = subject.id;
+        subjectFlowKey = subject.flowKey;
+        subjectLine = subject.subjectLine;
+        subjectCycle = subject.cycleNumber;
+        if (subject.startedNewCycle) {
+          await tx.subscriber.update({
+            where: { id: current.id },
+            data: { subjectCycleNumber: subject.cycleNumber },
+          });
+        }
+      }
+
+      selectedSubjectFlowKey = subjectFlowKey;
+      selectedSubjectLine = subjectLine;
+
       await tx.emailJob.update({
         where: { id: job.id },
         data: {
@@ -320,6 +428,10 @@ export async function processCustomerFlowUpdate(options: {
           triggerSource: reused ? job.triggerSource ?? "flow_request" : "flow_request",
           status: EmailJobStatus.PENDING,
           providerName: "shopify_messaging",
+          selectedSubjectId: subjectId,
+          selectedSubjectFlowKey: subjectFlowKey,
+          selectedSubjectLine: subjectLine,
+          selectedSubjectCycleNumber: subjectCycle,
         },
       });
 
@@ -328,6 +440,10 @@ export async function processCustomerFlowUpdate(options: {
         data: { pendingBatchId: job.id },
       });
     });
+
+    if (!selectedSubjectFlowKey) {
+      throw new Error("subject_selection_missing_flow_key");
+    }
 
     const handles = job.products
       .map((p) => p.handle)
@@ -363,6 +479,7 @@ export async function processCustomerFlowUpdate(options: {
       staggerInitial: false,
     });
 
+    // Write subject_id BEFORE xloxi-ready so Flow can branch to one Messaging template.
     await setCustomerXloxiMetafields(
       options.client,
       options.shopDomain,
@@ -377,6 +494,11 @@ export async function processCustomerFlowUpdate(options: {
           key: XLOXI_METAFIELD_KEYS.nextSelectionAt,
           type: "date_time",
           value: nextAt.toISOString(),
+        },
+        {
+          key: XLOXI_METAFIELD_KEYS.subjectId,
+          type: "single_line_text_field",
+          value: selectedSubjectFlowKey,
         },
       ],
     );
@@ -417,6 +539,8 @@ export async function processCustomerFlowUpdate(options: {
       batchId: job.id,
       products: handles.length,
       nextEmailAt: nextAt.toISOString(),
+      subjectFlowKey: selectedSubjectFlowKey,
+      subjectLine: selectedSubjectLine,
       reused,
     });
 
@@ -505,8 +629,8 @@ export async function acknowledgeFlowBatch(options: {
     return { status: "acknowledged", batchId: job.id };
   }
 
-  await prisma.$transaction([
-    prisma.emailJob.update({
+  await prisma.$transaction(async (tx) => {
+    await tx.emailJob.update({
       where: { id: job.id },
       data: {
         flowStatus: FlowBatchStatus.ACKNOWLEDGED,
@@ -515,8 +639,8 @@ export async function acknowledgeFlowBatch(options: {
         completedAt: job.completedAt ?? now,
         providerName: "shopify_messaging",
       },
-    }),
-    prisma.subscriber.update({
+    });
+    await tx.subscriber.update({
       where: { id: options.subscriberId },
       data: {
         processedBatchId: job.id,
@@ -525,8 +649,18 @@ export async function acknowledgeFlowBatch(options: {
         lastSuccessfulEmailAt: now,
         nextEmailAt: nextAt,
       },
-    }),
-  ]);
+    });
+
+    if (job.selectedSubjectId && job.selectedSubjectCycleNumber != null) {
+      await commitSubjectHistoryAfterAck(tx, {
+        shopId: options.shopId,
+        subscriberId: options.subscriberId,
+        emailSubjectId: job.selectedSubjectId,
+        cycleNumber: job.selectedSubjectCycleNumber,
+        emailJobId: job.id,
+      });
+    }
+  });
 
   if (options.client && options.shopDomain && options.customerGid) {
     try {

@@ -13,6 +13,8 @@ export const XLOXI_METAFIELD_KEYS = {
   processedBatchId: "processed_batch_id",
   lastProcessedAt: "last_processed_at",
   nextSelectionAt: "next_selection_at",
+  /** Flow routing key for Messaging campaign subject (e.g. "07"). */
+  subjectId: "subject_id",
 } as const;
 
 export type XloxiMetafieldKey =

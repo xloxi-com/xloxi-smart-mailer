@@ -155,6 +155,8 @@ model Shop {
   productVariants    ProductVariant[]
   subscribers        Subscriber[]
   productHistory     ProductHistory[]
+  emailSubjects      EmailSubject[]
+  subjectHistory     SubjectHistory[]
   emailJobs          EmailJob[]
   emailJobProducts   EmailJobProduct[]
   emailEvents        EmailEvent[]
@@ -336,6 +338,8 @@ model Subscriber {
   /// Merchant-paused — excluded from scheduler until resumed.
   paused                  Boolean               @default(false)
   currentCycleNumber      Int                   @default(1)
+  /// Independent cycle for email subject rotation (not product cycle).
+  subjectCycleNumber      Int                   @default(1)
   nextEmailAt             DateTime?             @db.Timestamptz(3)
   lastSuccessfulEmailAt   DateTime?             @db.Timestamptz(3)
   /// Mirrored from Shopify customer metafield xloxi.pending_batch_id
@@ -349,6 +353,7 @@ model Subscriber {
 
   shop             Shop              @relation(fields: [shopId], references: [id], onDelete: Cascade)
   productHistory   ProductHistory[]
+  subjectHistory   SubjectHistory[]
   emailJobs        EmailJob[]
   emailEvents      EmailEvent[]
   suppressions     Suppression[]
@@ -359,6 +364,49 @@ model Subscriber {
   @@index([shopId, nextEmailAt])
   @@index([shopId, marketingConsentState])
   @@index([shopId, paused])
+}
+
+/// Merchant-managed Messaging subject lines. Flow routes by flowKey because
+/// Shopify Messaging subjects do not support arbitrary Liquid/metafields.
+model EmailSubject {
+  id          String    @id @default(cuid())
+  shopId      String
+  /// Stable Flow routing key, e.g. "01"…"20" (written to xloxi.subject_id).
+  flowKey     String
+  subjectLine String
+  enabled     Boolean   @default(true)
+  sortOrder   Int       @default(0)
+  deletedAt   DateTime? @db.Timestamptz(3)
+  createdAt   DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt   DateTime  @updatedAt @db.Timestamptz(3)
+
+  shop    Shop             @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  history SubjectHistory[]
+  jobs    EmailJob[]
+
+  @@unique([shopId, flowKey])
+  @@index([shopId, enabled, deletedAt, sortOrder])
+}
+
+/// Per-subscriber subject usage within a subject cycle (no repeats until reset).
+model SubjectHistory {
+  id             String   @id @default(cuid())
+  shopId         String
+  subscriberId   String
+  emailSubjectId String
+  cycleNumber    Int
+  emailJobId     String?
+  usedAt         DateTime @default(now()) @db.Timestamptz(3)
+  createdAt      DateTime @default(now()) @db.Timestamptz(3)
+
+  shop         Shop         @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  subscriber   Subscriber   @relation(fields: [subscriberId], references: [id], onDelete: Cascade)
+  emailSubject EmailSubject @relation(fields: [emailSubjectId], references: [id], onDelete: Cascade)
+  emailJob     EmailJob?    @relation(fields: [emailJobId], references: [id], onDelete: SetNull)
+
+  @@unique([shopId, subscriberId, emailSubjectId, cycleNumber])
+  @@index([shopId, subscriberId, cycleNumber])
+  @@index([emailJobId])
 }
 
 model ProductHistory {
@@ -416,14 +464,24 @@ model EmailJob {
   triggerSource      String?
   flowReadyAt        DateTime?      @db.Timestamptz(3)
   acknowledgedAt     DateTime?      @db.Timestamptz(3)
+  /// Selected EmailSubject.id for this batch (Flow routes via flowKey metafield).
+  selectedSubjectId  String?
+  /// Snapshot of EmailSubject.flowKey at selection time (e.g. "07").
+  selectedSubjectFlowKey String?
+  /// Snapshot of subject line text at selection time.
+  selectedSubjectLine String?
+  /// Subject cycle number used when this subject was selected.
+  selectedSubjectCycleNumber Int?
   createdAt          DateTime       @default(now()) @db.Timestamptz(3)
   updatedAt          DateTime       @updatedAt @db.Timestamptz(3)
 
   shop             Shop              @relation(fields: [shopId], references: [id], onDelete: Cascade)
   subscriber       Subscriber        @relation(fields: [subscriberId], references: [id], onDelete: Cascade)
+  selectedSubject  EmailSubject?     @relation(fields: [selectedSubjectId], references: [id], onDelete: SetNull)
   products         EmailJobProduct[]
   events           EmailEvent[]
   productHistory   ProductHistory[]
+  subjectHistory   SubjectHistory[]
 
   @@unique([shopId, idempotencyKey])
   @@index([shopId, status, runAt])

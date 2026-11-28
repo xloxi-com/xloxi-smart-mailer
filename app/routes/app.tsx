@@ -27,6 +27,7 @@ export default function App() {
         <s-link href="/app/automation">Automation</s-link>
         <s-link href="/app/flow">Shopify Flow Integration</s-link>
         <s-link href="/app/messaging">Shopify Messaging</s-link>
+        <s-link href="/app/subjects">Email Subjects</s-link>
         <s-link href="/app/selection-history">Selection History</s-link>
         <s-link href="/app/settings">Settings</s-link>
       </s-app-nav>

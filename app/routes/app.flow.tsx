@@ -38,6 +38,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       keys: Object.values(XLOXI_METAFIELD_KEYS),
       processedBatchId: XLOXI_METAFIELD_KEYS.processedBatchId,
       pendingBatchId: XLOXI_METAFIELD_KEYS.pendingBatchId,
+      subjectId: XLOXI_METAFIELD_KEYS.subjectId,
     },
   };
 };
@@ -161,7 +162,13 @@ export default function FlowIntegrationPage() {
           </s-paragraph>
           <s-paragraph>3. Condition: marketing consent is SUBSCRIBED</s-paragraph>
           <s-paragraph>
-            4. Action: Shopify Messaging — Send marketing email
+            4. Condition on metafield{" "}
+            <code>
+              {metafields.namespace}.{metafields.subjectId}
+            </code>{" "}
+            (`01`…`20`) → exactly one Messaging “Send marketing email” (static
+            subject per campaign). See docs/SUBJECT_ROTATION_FLOW.md and{" "}
+            <s-link href="/app/subjects">Email Subjects</s-link>.
           </s-paragraph>
           <s-paragraph>
             5. Action: Update customer metafield{" "}

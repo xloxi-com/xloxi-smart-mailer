@@ -17,6 +17,7 @@ export type CustomerFlowSnapshot = {
     processedBatchId: string | null;
     lastProcessedAt: string | null;
     nextSelectionAt: string | null;
+    subjectId: string | null;
   };
 };
 
@@ -25,6 +26,7 @@ const METAFIELD_FRAGMENT = `
   processed: metafield(namespace: "${XLOXI_METAFIELD_NAMESPACE}", key: "${XLOXI_METAFIELD_KEYS.processedBatchId}") { value }
   lastProcessed: metafield(namespace: "${XLOXI_METAFIELD_NAMESPACE}", key: "${XLOXI_METAFIELD_KEYS.lastProcessedAt}") { value }
   nextSelection: metafield(namespace: "${XLOXI_METAFIELD_NAMESPACE}", key: "${XLOXI_METAFIELD_KEYS.nextSelectionAt}") { value }
+  subjectId: metafield(namespace: "${XLOXI_METAFIELD_NAMESPACE}", key: "${XLOXI_METAFIELD_KEYS.subjectId}") { value }
 `;
 
 export async function fetchCustomerFlowSnapshot(
@@ -41,6 +43,7 @@ export async function fetchCustomerFlowSnapshot(
       processed: { value: string } | null;
       lastProcessed: { value: string } | null;
       nextSelection: { value: string } | null;
+      subjectId: { value: string } | null;
     } | null;
   }>(
     client,
@@ -67,6 +70,7 @@ export async function fetchCustomerFlowSnapshot(
       processedBatchId: data.customer.processed?.value ?? null,
       lastProcessedAt: data.customer.lastProcessed?.value ?? null,
       nextSelectionAt: data.customer.nextSelection?.value ?? null,
+      subjectId: data.customer.subjectId?.value ?? null,
     },
   };
 }
@@ -204,6 +208,11 @@ export async function ensureXloxiCustomerMetafieldDefinitions(
       key: XLOXI_METAFIELD_KEYS.nextSelectionAt,
       name: "XLOXI Next Selection At",
       type: "date_time",
+    },
+    {
+      key: XLOXI_METAFIELD_KEYS.subjectId,
+      name: "XLOXI Subject ID",
+      type: "single_line_text_field",
     },
   ];
 
