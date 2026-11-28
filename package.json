@@ -2,7 +2,7 @@
   "name": "xloxi-smart-mailer",
   "private": true,
   "scripts": {
-    "build": "react-router build",
+    "build": "prisma generate && prisma migrate deploy && react-router build",
     "dev": "shopify app dev",
     "config:link": "shopify app config link",
     "generate": "shopify app generate",
@@ -13,6 +13,7 @@
     "start:web": "react-router-serve ./build/server/index.js",
     "docker-start": "npm run start:web",
     "setup": "prisma generate",
+    "postinstall": "prisma generate",
     "db:migrate": "prisma migrate deploy",
     "db:seed": "prisma db seed",
     "lint": "eslint --ignore-path .gitignore --cache --cache-location ./node_modules/.cache/eslint .",
