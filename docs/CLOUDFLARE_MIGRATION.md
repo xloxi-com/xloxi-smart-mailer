@@ -128,3 +128,25 @@ false
 npx tsx scripts/activation-readiness-check.mts
 npx tsx scripts/shop-settings-check.mts
 ```
+
+## Workers Builds (Git → Cloudflare)
+
+Dashboard path: Workers → `xloxi-smart-mailer` → Settings → Build
+
+| Setting | Required value |
+| --- | --- |
+| Git branch | `cloudflare-migration` (or `main` **after** CF migration is merged) |
+| Build command | `npm run build` |
+| Deploy command | `npx wrangler deploy --config ./build/server/wrangler.json` |
+| Root directory | `/` |
+
+**Why:** Vite writes `build/server/wrangler.json`. Bare `npx wrangler deploy` often fails in Workers Builds with a user-config vs `.wrangler/deploy/config.json` path conflict. Pinning `--config` avoids that.
+
+Local / CLI (Free Plan):
+
+```bash
+npm run deploy:cf
+# same as: npm run build && wrangler deploy --config ./build/server/wrangler.json
+```
+
+Do **not** point Builds at stale `main` while production code still lives only on `cloudflare-migration`.
