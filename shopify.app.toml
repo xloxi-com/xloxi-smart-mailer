@@ -3,10 +3,10 @@
 # Distribution: Custom (Partner Dashboard) → SDK AppDistribution.SingleMerchant
 # Keeps OAuth + App Bridge embedded auth (do NOT use AppDistribution.ShopifyAdmin).
 
-# Production: set application_url + auth.redirect_urls to the Cloud Run HTTPS origin
-# (see docs/DEPLOYMENT.md). Custom distribution — do not publish as public App Store app.
+# Production: Cloudflare Workers Free Plan (see docs/CLOUDFLARE_MIGRATION.md).
+# Custom distribution — do not publish as public App Store app.
 client_id = "db1a89803399665d6c5e9980ccb722f3"
-application_url = "https://xloxi-smart-mailer-one.vercel.app"
+application_url = "https://xloxi-smart-mailer.nirojannirojan68.workers.dev"
 embedded = true
 name = "XLOXI Smart Product Mailer"
 handle = "xloxi-smart-mailer"
@@ -75,7 +75,9 @@ api_version = "2026-10"
   compliance_topics = [ "shop/redact" ]
 
 [auth]
-redirect_urls = [ "https://xloxi-smart-mailer-one.vercel.app/auth/callback" ]
+redirect_urls = [
+  "https://xloxi-smart-mailer.nirojannirojan68.workers.dev/auth/callback"
+]
 
 [build]
 automatically_update_urls_on_dev = true

@@ -2,7 +2,8 @@
 
 Baseline: `2f31ebe` · Branch: `cloudflare-migration`  
 Production DB: existing Supabase Postgres (never reset)  
-Current live host until cutover: `https://xloxi-smart-mailer-one.vercel.app`
+Production Worker: `https://xloxi-smart-mailer.nirojannirojan68.workers.dev`  
+Rollback host: `https://xloxi-smart-mailer-one.vercel.app`
 
 ## Architecture
 

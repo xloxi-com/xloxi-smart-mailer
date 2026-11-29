@@ -1,14 +1,5 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "regions": ["syd1"],
-  "crons": [
-    {
-      "path": "/api/jobs/webhooks",
-      "schedule": "0 12 * * *"
-    },
-    {
-      "path": "/api/jobs/scheduler",
-      "schedule": "0 14 * * *"
-    }
-  ]
+  "crons": []
 }

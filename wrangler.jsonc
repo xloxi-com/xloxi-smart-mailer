@@ -1,6 +1,6 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "xloxi-smart-mailer-staging",
+  "name": "xloxi-smart-mailer",
   "main": "./workers/app.ts",
   "compatibility_date": "2025-11-28",
   "compatibility_flags": ["nodejs_compat"],
@@ -10,8 +10,7 @@
     "enabled": true
   },
   "upload_source_maps": true,
-  // Staging keeps cron defined but SCHEDULER_ENABLED secret must stay "false"
-  // until cutover so Vercel remains the only live scheduler.
+  // Mon/Thu 14:00 UTC. Keep SCHEDULER_ENABLED secret false until Vercel crons are off.
   "triggers": {
     "crons": ["0 14 * * 1,4"]
   },
@@ -19,25 +18,23 @@
     "producers": [
       {
         "binding": "SCHEDULER_QUEUE",
-        "queue": "xloxi-smart-mailer-scheduler-staging"
+        "queue": "xloxi-smart-mailer-scheduler"
       }
     ],
     "consumers": [
       {
-        "queue": "xloxi-smart-mailer-scheduler-staging",
+        "queue": "xloxi-smart-mailer-scheduler",
         "max_batch_size": 1,
         "max_batch_timeout": 5,
         "max_retries": 5,
-        "dead_letter_queue": "xloxi-smart-mailer-scheduler-dlq-staging"
+        "dead_letter_queue": "xloxi-smart-mailer-scheduler-dlq"
       }
     ]
   },
-  // Create with: npx wrangler hyperdrive create xloxi-smart-mailer-db --connection-string="$DIRECT_URL"
-  // Then replace id below. localConnectionString is for wrangler dev only (.dev.vars).
   "hyperdrive": [
     {
       "binding": "HYPERDRIVE",
-      // Existing Supabase Postgres (production data preserved). Origin set at create time.
+      // Existing Supabase Postgres (production data preserved).
       "id": "34d11ff9c545410f938cd4fd63eddb15"
     }
   ],
@@ -47,5 +44,7 @@
     "EMAIL_PROVIDER_APPROVED": "false",
     "SCHEDULER_PLATFORM": "cloudflare",
     "NODE_ENV": "production"
-  }
+  },
+  // Staging Worker (optional): npx wrangler deploy -c wrangler.staging.jsonc
+  "env": {}
 }
