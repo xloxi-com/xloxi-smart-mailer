@@ -114,6 +114,7 @@ jobs:
           app/domain
           app/shopify
           app/services/scheduler-scale.server.test.ts
+          app/services/selection-preview.server.test.ts
           --reporter=default
         env:
           UNSUBSCRIBE_SIGNING_SECRET: ci-unsub-secret

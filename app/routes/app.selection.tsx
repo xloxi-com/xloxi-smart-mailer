@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type {
   ActionFunctionArgs,
   HeadersFunction,
@@ -10,21 +10,43 @@ import { boundary } from "@shopify/shopify-app-react-router/server";
 import { requireAdminAuth } from "../shopify/auth.server";
 import { ensureShop } from "../services/shop.server";
 import {
-  listTestSubscribers,
   prepareTestBatch,
   previewRandomSelection,
+  searchTestSubscribers,
+  type TestSubscriberRow,
 } from "../services/selection-preview.server";
-import { formatMoney } from "../utils/admin-format";
+import { clampPage, formatMoney } from "../utils/admin-format";
 import { toMerchantSafeError } from "../lib/safe-error.server";
+
+const SEARCH_DEBOUNCE_MS = 300;
+
+function blockReasonLabel(reason: string | null): string | null {
+  switch (reason) {
+    case "marketing_not_subscribed":
+      return "Not subscribed to marketing";
+    case "customer_suppressed":
+      return "Suppressed — cannot send";
+    case "customer_paused":
+      return "Paused";
+    case "customer_ineligible":
+      return "Ineligible";
+    case "customer_deleted":
+      return "Deleted";
+    default:
+      return reason;
+  }
+}
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   const { shop } = await requireAdminAuth(request);
   const shopRow = await ensureShop(shop);
   const url = new URL(request.url);
-  const subscribers = await listTestSubscribers(
-    shopRow.id,
-    url.searchParams.get("q"),
-  );
+  const subscribers = await searchTestSubscribers({
+    shopId: shopRow.id,
+    q: url.searchParams.get("q"),
+    page: clampPage(url.searchParams.get("page")),
+    pageSize: 25,
+  });
   return {
     shop,
     subscribers,
@@ -115,10 +137,15 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       };
     }
   } catch (error) {
+    const message =
+      error instanceof Error ? error.message : "Selection failed";
+    const friendly =
+      blockReasonLabel(message) ??
+      toMerchantSafeError(error, "Selection failed");
     return {
       ok: false,
       intent,
-      error: toMerchantSafeError(error, "Selection failed"),
+      error: friendly,
     };
   }
 
@@ -126,35 +153,97 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 };
 
 export default function RandomSelectionPage() {
-  const { subscribers, defaults } = useLoaderData<typeof loader>();
-  const fetcher = useFetcher<typeof action>();
+  const initial = useLoaderData<typeof loader>();
+  const actionFetcher = useFetcher<typeof action>();
+  const searchFetcher = useFetcher<typeof loader>();
   const shopify = useAppBridge();
-  const [subscriberId, setSubscriberId] = useState(
-    subscribers[0]?.id ?? "",
+
+  const [query, setQuery] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
+  const [page, setPage] = useState(1);
+  const [selected, setSelected] = useState<TestSubscriberRow | null>(null);
+  const [batchSize, setBatchSize] = useState(
+    String(initial.defaults.productsPerEmail),
   );
-  const [batchSize, setBatchSize] = useState(String(defaults.productsPerEmail));
 
   useEffect(() => {
-    if (!fetcher.data) return;
-    if (!fetcher.data.ok && fetcher.data.error) {
-      shopify.toast.show(fetcher.data.error, { isError: true });
+    const timer = window.setTimeout(() => {
+      setDebouncedQuery(query.trim());
+      setPage(1);
+    }, SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [query]);
+
+  useEffect(() => {
+    const params = new URLSearchParams();
+    if (debouncedQuery) params.set("q", debouncedQuery);
+    if (page > 1) params.set("page", String(page));
+    const qs = params.toString();
+    searchFetcher.load(qs ? `/app/selection?${qs}` : "/app/selection");
+    // searchFetcher identity changes; depend on query inputs only.
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- intentional
+  }, [debouncedQuery, page]);
+
+  const subscribers = searchFetcher.data?.subscribers ?? initial.subscribers;
+  const totalPages = Math.max(
+    1,
+    Math.ceil(subscribers.total / subscribers.pageSize),
+  );
+  const searching =
+    searchFetcher.state === "loading" || searchFetcher.state === "submitting";
+
+  const selectedBlocked = useMemo(() => {
+    if (!selected) return "Select a test customer";
+    if (!selected.selectable) {
+      return (
+        blockReasonLabel(selected.blockReason) ??
+        "This customer cannot receive a test batch"
+      );
+    }
+    return null;
+  }, [selected]);
+
+  useEffect(() => {
+    if (!actionFetcher.data) return;
+    if (!actionFetcher.data.ok && actionFetcher.data.error) {
+      shopify.toast.show(actionFetcher.data.error, { isError: true });
       return;
     }
-    if (fetcher.data.intent === "preview") {
+    if (actionFetcher.data.intent === "preview") {
       shopify.toast.show(
-        fetcher.data.selection
-          ? `Preview · ${fetcher.data.selection.products.length} product(s)`
+        actionFetcher.data.selection
+          ? `Preview · ${actionFetcher.data.selection.products.length} product(s)`
           : "No eligible products for preview",
       );
     }
-    if (fetcher.data.intent === "prepare" && fetcher.data.ok) {
+    if (actionFetcher.data.intent === "prepare" && actionFetcher.data.ok) {
       shopify.toast.show(
-        `Test batch ${fetcher.data.flowStatus}${fetcher.data.batchId ? ` · ${fetcher.data.batchId}` : ""}`,
+        `Test batch ${actionFetcher.data.flowStatus}${actionFetcher.data.batchId ? ` · ${actionFetcher.data.batchId}` : ""}`,
       );
     }
-  }, [fetcher.data, shopify]);
+  }, [actionFetcher.data, shopify]);
 
-  const preview = fetcher.data?.intent === "preview" ? fetcher.data.selection : null;
+  const preview =
+    actionFetcher.data?.intent === "preview"
+      ? actionFetcher.data.selection
+      : null;
+
+  const submitPreview = () => {
+    if (!selected || selectedBlocked) {
+      shopify.toast.show(selectedBlocked ?? "Select a test customer", {
+        isError: true,
+      });
+      return;
+    }
+    actionFetcher.submit(
+      {
+        intent: "preview",
+        subscriberId: selected.id,
+        batchSize,
+      },
+      { method: "POST" },
+    );
+  };
 
   return (
     <s-page heading="Random Selection">
@@ -166,23 +255,150 @@ export default function RandomSelectionPage() {
           Product history is preserved.
         </s-paragraph>
         <s-stack direction="block" gap="base">
-          <s-select
-            label="Test customer"
-            name="subscriberId"
-            value={subscriberId}
-            onChange={(event) =>
-              setSubscriberId(String(event.currentTarget.value ?? ""))
+          <s-search-field
+            label="Search customers"
+            name="q"
+            value={query}
+            placeholder="Email or Shopify customer ID"
+            onInput={(event) =>
+              setQuery(String(event.currentTarget.value ?? ""))
             }
-          >
-            <s-option value="">Select…</s-option>
-            {subscribers.map((s) => (
-              <s-option key={s.id} value={s.id}>
-                {s.emailNormalized}
-                {s.paused ? " (paused)" : ""}
-                {!s.eligible ? " (ineligible)" : ""}
-              </s-option>
-            ))}
-          </s-select>
+            onChange={(event) =>
+              setQuery(String(event.currentTarget.value ?? ""))
+            }
+          />
+
+          <s-box padding="base" borderWidth="base" borderRadius="base">
+            <s-stack direction="block" gap="base">
+              <s-stack direction="inline" gap="base">
+                <s-paragraph>
+                  {searching ? "Searching…" : `${subscribers.total} match(es)`}
+                  {subscribers.q ? ` for “${subscribers.q}”` : ""}
+                </s-paragraph>
+              </s-stack>
+
+              {subscribers.rows.length === 0 ? (
+                <s-banner tone="info" heading="No subscriber found">
+                  No customers match this search. Try a full email (for example
+                  wndgayan@gmail.com) or the Shopify customer ID, then sync
+                  subscribers if the customer is missing.
+                </s-banner>
+              ) : (
+                <s-stack direction="block" gap="small-200">
+                  {subscribers.rows.map((row) => {
+                    const isSelected = selected?.id === row.id;
+                    return (
+                      <s-box
+                        key={row.id}
+                        padding="base"
+                        borderWidth="base"
+                        borderRadius="base"
+                        {...(isSelected ? { background: "subdued" } : {})}
+                      >
+                        <s-stack direction="block" gap="small-200">
+                          <s-stack direction="inline" gap="base">
+                            <s-stack direction="block" gap="small-200">
+                              <s-paragraph>
+                                <strong>{row.emailNormalized}</strong>
+                                {isSelected ? " · selected" : ""}
+                              </s-paragraph>
+                              <s-text color="subdued">
+                                {row.shopifyCustomerGid}
+                              </s-text>
+                            </s-stack>
+                            <s-button
+                              variant={isSelected ? "primary" : "secondary"}
+                              onClick={() => setSelected(row)}
+                            >
+                              {isSelected ? "Selected" : "Select"}
+                            </s-button>
+                          </s-stack>
+                          <s-stack direction="inline" gap="small-200">
+                            <s-badge
+                              tone={
+                                row.marketingConsentState === "SUBSCRIBED"
+                                  ? "success"
+                                  : "warning"
+                              }
+                            >
+                              {row.marketingConsentState}
+                            </s-badge>
+                            <s-badge
+                              tone={row.eligible ? "success" : "caution"}
+                            >
+                              {row.eligible ? "Eligible" : "Ineligible"}
+                            </s-badge>
+                            {row.paused ? (
+                              <s-badge tone="warning">Paused</s-badge>
+                            ) : null}
+                            {row.isSuppressed ? (
+                              <s-badge tone="critical">Suppressed</s-badge>
+                            ) : null}
+                            {!row.selectable ? (
+                              <s-badge tone="critical">
+                                {blockReasonLabel(row.blockReason) ?? "Blocked"}
+                              </s-badge>
+                            ) : (
+                              <s-badge tone="success">Selectable</s-badge>
+                            )}
+                          </s-stack>
+                        </s-stack>
+                      </s-box>
+                    );
+                  })}
+                </s-stack>
+              )}
+
+              {subscribers.total > subscribers.pageSize ? (
+                <s-stack direction="inline" gap="base">
+                  <s-button
+                    variant="secondary"
+                    disabled={page <= 1 || searching}
+                    onClick={() => setPage((p) => Math.max(1, p - 1))}
+                  >
+                    Previous
+                  </s-button>
+                  <s-paragraph>
+                    Page {subscribers.page} of {totalPages}
+                  </s-paragraph>
+                  <s-button
+                    variant="secondary"
+                    disabled={page >= totalPages || searching}
+                    onClick={() =>
+                      setPage((p) => Math.min(totalPages, p + 1))
+                    }
+                  >
+                    Next
+                  </s-button>
+                </s-stack>
+              ) : null}
+            </s-stack>
+          </s-box>
+
+          {selected ? (
+            <s-banner
+              tone={selected.selectable ? "success" : "warning"}
+              heading={
+                selected.selectable
+                  ? "Customer selected"
+                  : "Customer cannot receive a test batch"
+              }
+            >
+              {selected.emailNormalized} · {selected.marketingConsentState}
+              {selected.paused ? " · paused" : ""}
+              {selected.isSuppressed ? " · suppressed" : ""}
+              {!selected.eligible ? " · ineligible" : ""}
+              {selectedBlocked && !selected.selectable
+                ? ` — ${selectedBlocked}`
+                : ""}
+            </s-banner>
+          ) : (
+            <s-banner tone="info" heading="No customer selected">
+              Search and select a subscribed, eligible customer to preview or
+              prepare a test batch.
+            </s-banner>
+          )}
+
           <s-number-field
             label="Product quantity"
             name="batchSize"
@@ -190,43 +406,35 @@ export default function RandomSelectionPage() {
             max={6}
             value={batchSize}
             onChange={(event) =>
-              setBatchSize(String(event.currentTarget.value ?? "6"))
+              setBatchSize(String(event.currentTarget.value ?? "4"))
             }
           />
           <s-stack direction="inline" gap="base">
             <s-button
               variant="primary"
-              onClick={() =>
-                fetcher.submit(
-                  {
-                    intent: "preview",
-                    subscriberId,
-                    batchSize,
-                  },
-                  { method: "POST" },
-                )
-              }
+              disabled={Boolean(selectedBlocked)}
+              onClick={submitPreview}
             >
               Preview random products
             </s-button>
             <s-button
               variant="secondary"
-              onClick={() =>
-                fetcher.submit(
-                  {
-                    intent: "preview",
-                    subscriberId,
-                    batchSize,
-                  },
-                  { method: "POST" },
-                )
-              }
+              disabled={Boolean(selectedBlocked)}
+              onClick={submitPreview}
             >
               Regenerate selection
             </s-button>
             <s-button
               variant="secondary"
+              disabled={Boolean(selectedBlocked)}
               onClick={() => {
+                if (!selected || selectedBlocked) {
+                  shopify.toast.show(
+                    selectedBlocked ?? "Select a test customer",
+                    { isError: true },
+                  );
+                  return;
+                }
                 if (
                   !window.confirm(
                     "Prepare a test batch? This writes customer tags and metafields. It will not send email from XLOXI. Shopify Messaging may send if Workflow B is live.",
@@ -234,10 +442,10 @@ export default function RandomSelectionPage() {
                 ) {
                   return;
                 }
-                fetcher.submit(
+                actionFetcher.submit(
                   {
                     intent: "prepare",
-                    subscriberId,
+                    subscriberId: selected.id,
                     batchSize,
                     confirm: "1",
                   },
