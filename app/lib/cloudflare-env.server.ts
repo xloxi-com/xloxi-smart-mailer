@@ -23,6 +23,10 @@ export type CloudflareWorkerEnv = {
   SCHEDULER_PLATFORM?: string;
   /** Must be "true" for Cron/Queue scheduler to run (staging default: unset/false). */
   SCHEDULER_ENABLED?: string;
+  /** Temporary one-customer smoke test (auto-expires via SMOKE_TEST_EXPIRES_AT). */
+  SMOKE_TEST_EMAIL?: string;
+  SMOKE_TEST_EXPIRES_AT?: string;
+  SMOKE_TEST_IDEM_KEY?: string;
   NODE_ENV?: string;
   [key: string]: unknown;
 };
@@ -43,6 +47,9 @@ const STRING_KEYS = [
   "EMAIL_PROVIDER_APPROVED",
   "SCHEDULER_PLATFORM",
   "SCHEDULER_ENABLED",
+  "SMOKE_TEST_EMAIL",
+  "SMOKE_TEST_EXPIRES_AT",
+  "SMOKE_TEST_IDEM_KEY",
   "NODE_ENV",
 ] as const;
 

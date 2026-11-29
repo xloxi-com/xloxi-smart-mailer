@@ -233,6 +233,18 @@ async function processEventBody(event: WebhookEvent): Promise<void> {
       const { processCustomerFlowUpdate } = await import(
         "../services/flow-selection.server"
       );
+      const { isSmokeTestActive, isSmokeAllowlistedCustomer } = await import(
+        "../services/scheduler-smoke.server"
+      );
+      const smoke = isSmokeTestActive();
+      const forceProcess = Boolean(
+        smoke &&
+          (await isSmokeAllowlistedCustomer({
+            shopId: shopRow.id,
+            customerGid,
+            email: smoke.email,
+          })),
+      );
       const flowResult = await processCustomerFlowUpdate({
         client: admin,
         shopDomain,
@@ -243,6 +255,7 @@ async function processEventBody(event: WebhookEvent): Promise<void> {
         inStockOnly: settings?.inStockOnly !== false,
         automationEnabled: settings?.automationEnabled === true,
         testMode: settings?.testMode !== false,
+        forceProcess,
       });
       logger.info("flow_customer_update_processed", {
         shop: shopDomain,

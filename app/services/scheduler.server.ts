@@ -34,6 +34,11 @@ import {
   type DueCursor,
   type DueSubscriberRow,
 } from "./schedule-audience.server";
+import {
+  claimSmokeIdempotency,
+  fetchSmokeAllowlistedSubscriber,
+  isSmokeTestActive,
+} from "./scheduler-smoke.server";
 import { XLOXI_TAG_REQUEST } from "./flow-tags.server";
 import type { AdminGraphqlClient } from "../shopify/admin-graphql.server";
 
@@ -203,6 +208,8 @@ async function findIncompleteScheduleRun(
       status: {
         in: [ScheduleRunStatus.RUNNING, ScheduleRunStatus.DEFERRED],
       },
+      // Smoke windows are one-shot and must never resume the normal audience.
+      NOT: { scheduleDate: { startsWith: "smoke:" } },
     },
     orderBy: { scheduleDate: "desc" },
   });
@@ -381,6 +388,144 @@ async function defaultTagRequest(
   await tagsAdd(client, shopDomain, row.shopifyCustomerGid, [XLOXI_TAG_REQUEST]);
 }
 
+async function scheduleSmokeAllowlistedOnly(options: {
+  shop: ShopRow;
+  now: Date;
+  tagRequest?: TagRequestFn;
+  budgetMs?: number;
+  dryRun?: boolean;
+  smoke: NonNullable<ReturnType<typeof isSmokeTestActive>>;
+}): Promise<SchedulerShopResult> {
+  const result: SchedulerShopResult = {
+    shopId: options.shop.id,
+    shopDomain: options.shop.shopDomain,
+    scheduleRunId: null,
+    scheduleDate: null,
+    dueFound: 0,
+    reserved: 0,
+    skippedNoProducts: 0,
+    skippedIneligible: 0,
+    skippedActiveJob: 0,
+    skippedLimit: 0,
+    deferred: 0,
+    errors: 0,
+    hasMore: false,
+    continueDelayMs: SCHEDULER_CHAIN_DELAY_MS,
+    status: null,
+  };
+
+  const claimed = await claimSmokeIdempotency(options.smoke);
+  if (!claimed) {
+    logger.info("scheduler_smoke_skipped_already_ran", {
+      shop: options.shop.shopDomain,
+      key: options.smoke.idempotencyKey,
+    });
+    result.status = "SMOKE_IDEMPOTENT";
+    return result;
+  }
+
+  const row = await fetchSmokeAllowlistedSubscriber({
+    shopId: options.shop.id,
+    email: options.smoke.email,
+  });
+  if (!row) {
+    logger.warn("scheduler_smoke_subscriber_missing", {
+      shop: options.shop.shopDomain,
+    });
+    result.skippedIneligible = 1;
+    result.status = "SMOKE_NO_SUBSCRIBER";
+    return result;
+  }
+
+  result.dueFound = 1;
+  // Isolated smoke window — never shares Mon/Thu ScheduleRun cursors.
+  const scheduleDate = `smoke:${scheduleDateUtc(options.now)}`;
+  let run = await prisma.scheduleRun.upsert({
+    where: {
+      shopId_scheduleDate: {
+        shopId: options.shop.id,
+        scheduleDate,
+      },
+    },
+    create: {
+      shopId: options.shop.id,
+      scheduleDate,
+      status: ScheduleRunStatus.RUNNING,
+      pageSize: 1,
+      eligibleTotal: 1,
+      attemptCount: 1,
+      startedAt: options.now,
+      deferred: 1,
+    },
+    update: {
+      status: ScheduleRunStatus.RUNNING,
+      pageSize: 1,
+      eligibleTotal: 1,
+      attemptCount: { increment: 1 },
+      startedAt: options.now,
+      completedAt: null,
+      nextAttemptAt: null,
+      lastError: null,
+      deferred: 1,
+    },
+  });
+  result.scheduleRunId = run.id;
+  result.scheduleDate = run.scheduleDate;
+
+  let tagRequest = options.tagRequest;
+  if (!tagRequest) {
+    if (options.dryRun) {
+      tagRequest = async () => undefined;
+    } else {
+      const { getOfflineAdmin } = await import("../shopify/offline-admin.server");
+      const { admin } = await getOfflineAdmin(options.shop.shopDomain);
+      tagRequest = (r) =>
+        defaultTagRequest(admin, options.shop.shopDomain, r);
+    }
+  }
+
+  const tagged = await tagDuePage({
+    rows: [row],
+    tagRequest,
+    budgetMs: options.budgetMs ?? SCHEDULER_TICK_BUDGET_MS,
+    concurrency: 1,
+  });
+  result.reserved = tagged.tagged;
+  result.errors += tagged.failed;
+
+  run = await prisma.scheduleRun.update({
+    where: { id: run.id },
+    data: {
+      status: ScheduleRunStatus.COMPLETED,
+      queued: { increment: tagged.tagged },
+      failed: { increment: tagged.failed },
+      deferred: 0,
+      cursorSubscriberId: row.id,
+      cursorNextEmailAt: row.nextEmailAt
+        ? row.nextEmailAt.toISOString()
+        : "",
+      completedAt: options.now,
+      nextAttemptAt: null,
+      lastError: tagged.tagged > 0 ? null : "smoke_tag_failed",
+    },
+  });
+  result.status = run.status;
+  result.hasMore = false;
+  result.deferred = 0;
+
+  logger.info("scheduler_smoke_complete", {
+    shop: options.shop.shopDomain,
+    scheduleRunId: run.id,
+    tagged: tagged.tagged,
+    failed: tagged.failed,
+    subscriberId: row.id,
+    smokeKey: options.smoke.idempotencyKey,
+    expiresAt: options.smoke.expiresAt.toISOString(),
+  });
+
+  return result;
+}
+
 async function scheduleShop(options: {
   shop: ShopRow;
   now: Date;
@@ -388,6 +533,16 @@ async function scheduleShop(options: {
   budgetMs?: number;
   dryRun?: boolean;
 }): Promise<SchedulerShopResult> {
+  const smoke = isSmokeTestActive(options.now);
+  if (smoke) {
+    logger.info("scheduler_smoke_active", {
+      shop: options.shop.shopDomain,
+      expiresAt: smoke.expiresAt.toISOString(),
+      key: smoke.idempotencyKey,
+    });
+    return scheduleSmokeAllowlistedOnly({ ...options, smoke });
+  }
+
   const settings = options.shop.automationSettings!;
   const pageSize = Math.min(
     SCHEDULE_PAGE_SIZE,
@@ -418,6 +573,15 @@ async function scheduleShop(options: {
       logger.info("scheduler_skipped_off_mon_thu", {
         shop: options.shop.shopDomain,
         weekday: options.now.getUTCDay(),
+      });
+      return result;
+    }
+    // Never resume an isolated smoke:* window from normal ticks.
+    if (incomplete.scheduleDate.startsWith("smoke:")) {
+      logger.info("scheduler_skipped_off_mon_thu", {
+        shop: options.shop.shopDomain,
+        weekday: options.now.getUTCDay(),
+        ignoredSmokeRun: incomplete.scheduleDate,
       });
       return result;
     }

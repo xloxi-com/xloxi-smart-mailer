@@ -2,7 +2,10 @@
  * Liveness probe — no auth, no database.
  * Cloudflare Workers / load balancers: GET /health
  */
+import { smokeHealthSnapshot } from "../services/scheduler-smoke.server";
+
 export const loader = async () => {
+  const smoke = smokeHealthSnapshot();
   return Response.json(
     {
       status: "ok",
@@ -10,6 +13,8 @@ export const loader = async () => {
       platform: process.env.RUNTIME_PLATFORM ?? "node",
       schedulerEnabled: process.env.SCHEDULER_ENABLED === "true",
       emailSendingEnabled: process.env.EMAIL_SENDING_ENABLED === "true",
+      smokeTestActive: smoke.smokeTestActive,
+      smokeTestExpiresAt: smoke.smokeTestExpiresAt,
       time: new Date().toISOString(),
     },
     {
