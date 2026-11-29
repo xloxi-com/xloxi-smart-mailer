@@ -7,7 +7,7 @@ import type { EmailJob, EmailJobProduct, Prisma } from "@prisma/client";
 import { EmailJobStatus, FlowBatchStatus } from "../lib/prisma.server";
 import prisma from "../db.server";
 
-type Tx = Prisma.TransactionClient;
+type Tx = Prisma.TransactionClient | import("../lib/prisma.server").PrismaClient;
 
 export async function getSentProductIdsInCycle(
   tx: Tx,
