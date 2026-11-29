@@ -133,20 +133,28 @@ npx tsx scripts/shop-settings-check.mts
 
 Dashboard path: Workers → `xloxi-smart-mailer` → Settings → Build
 
+After `cloudflare-migration` is merged into `main`, use these settings so every push to `main` auto-deploys:
+
 | Setting | Required value |
 | --- | --- |
-| Git branch | `cloudflare-migration` (or `main` **after** CF migration is merged) |
+| Git repository | `xloxi-com/xloxi-smart-mailer` |
+| Git branch | `main` |
+| Root directory | `/` |
+| Node.js version | `22` (or `.node-version` → `22.15.0`) |
+| Install command | `npm ci` (default) |
 | Build command | `npm run build` |
 | Deploy command | `npx wrangler deploy --config ./build/server/wrangler.json` |
-| Root directory | `/` |
+| Preview command | `npx wrangler versions upload --config ./build/server/wrangler.json` |
 
-**Why:** Vite writes `build/server/wrangler.json`. Bare `npx wrangler deploy` often fails in Workers Builds with a user-config vs `.wrangler/deploy/config.json` path conflict. Pinning `--config` avoids that.
+**Why deploy `--config`:** Vite writes `build/server/wrangler.json`. Bare `npx wrangler deploy` fails in Workers Builds when user-config and `.wrangler/deploy/config.json` resolve under different base paths.
 
-Local / CLI (Free Plan):
+**Root cause of Build #1536d5f4:** Builds targeted stale `main` (pre-`wrangler.jsonc` Vercel app) and used bare `npx wrangler deploy`.
+
+Local / CLI (Free Plan) — must be logged in as **`nirojannirojan68@gmail.com`** (account `a6b4c2aee2d5d9a43154d2e2b2930a09`):
 
 ```bash
 npm run deploy:cf
 # same as: npm run build && wrangler deploy --config ./build/server/wrangler.json
 ```
 
-Do **not** point Builds at stale `main` while production code still lives only on `cloudflare-migration`.
+Preserve runtime secrets (`SCHEDULER_ENABLED=true`, Shopify secrets, jobs secret). Plain vars stay `EMAIL_SENDING_ENABLED=false`.

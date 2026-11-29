@@ -1,6 +1,8 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "xloxi-smart-mailer",
+  // Production account (nirojannirojan68@gmail.com) — prevents accidental deploy to another login.
+  "account_id": "a6b4c2aee2d5d9a43154d2e2b2930a09",
   "main": "./workers/app.ts",
   "compatibility_date": "2025-11-28",
   "compatibility_flags": ["nodejs_compat"],
