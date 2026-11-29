@@ -12,11 +12,13 @@ WORKDIR /app
 # ---- Dependencies ----
 FROM base AS deps
 # Prisma schema must exist before npm ci when install hooks run generate.
-COPY package.json package-lock.json* ./
+COPY package.json package-lock.json* .npmrc ./
 COPY prisma ./prisma
 # Dummy URLs satisfy schema env() during generate — no DB connection needed.
 ENV DATABASE_URL="postgresql://prisma:prisma@127.0.0.1:5432/prisma?schema=public"
 ENV DIRECT_URL="postgresql://prisma:prisma@127.0.0.1:5432/prisma?schema=public"
+# Match CI: install all deps (including dev) for the build stage.
+ENV NODE_ENV=development
 RUN npm ci
 
 # ---- Build ----
