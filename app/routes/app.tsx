@@ -1,4 +1,8 @@
-import type { HeadersFunction, LoaderFunctionArgs } from "react-router";
+import type {
+  HeadersFunction,
+  LoaderFunctionArgs,
+  ShouldRevalidateFunctionArgs,
+} from "react-router";
 import { Outlet, useLoaderData, useRouteError } from "react-router";
 import { boundary } from "@shopify/shopify-app-react-router/server";
 import { AppProvider } from "@shopify/shopify-app-react-router/react";
@@ -13,6 +17,35 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     shop,
   };
 };
+
+/**
+ * Selection fetcher actions must not revalidate this parent loader — parallel
+ * authenticate.admin + Prisma Session reads contend with the action on the
+ * Workers pool (max:1) and crash the iframe with a blank Application Error.
+ */
+export function shouldRevalidate({
+  formMethod,
+  formData,
+  formAction,
+  defaultShouldRevalidate,
+}: ShouldRevalidateFunctionArgs) {
+  if (formMethod && formMethod !== "GET") {
+    const actionPath =
+      typeof formAction === "string"
+        ? formAction
+        : formAction != null
+          ? String(formAction)
+          : "";
+    const onSelection =
+      actionPath.includes("/app/selection") ||
+      actionPath.endsWith("/selection");
+    const intent = String(formData?.get("intent") ?? "");
+    if (onSelection && (intent === "preview" || intent === "prepare")) {
+      return false;
+    }
+  }
+  return defaultShouldRevalidate;
+}
 
 export default function App() {
   const { apiKey } = useLoaderData<typeof loader>();

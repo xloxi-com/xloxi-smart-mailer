@@ -3,11 +3,15 @@ import type {
   ActionFunctionArgs,
   HeadersFunction,
   LoaderFunctionArgs,
+  ShouldRevalidateFunctionArgs,
 } from "react-router";
 import { useFetcher, useLoaderData } from "react-router";
 import { useAppBridge } from "@shopify/app-bridge-react";
 import { boundary } from "@shopify/shopify-app-react-router/server";
-import { requireAdminAuth } from "../shopify/auth.server";
+import {
+  requireAdminAuth,
+  throwReauthorizeIfSessionInvalid,
+} from "../shopify/auth.server";
 import { ensureShop } from "../services/shop.server";
 import {
   prepareTestBatch,
@@ -19,6 +23,26 @@ import { clampPage, formatMoney } from "../utils/admin-format";
 import { toMerchantSafeError } from "../lib/safe-error.server";
 
 const SEARCH_DEBOUNCE_MS = 300;
+
+/**
+ * Preview (and prepare UI feedback) is fully carried by the fetcher action
+ * response. Revalidating parent + child loaders right after POST contends for
+ * the Cloudflare Workers Prisma pool (max:1) and surfaces as a blank
+ * "Application Error" even when the action itself succeeded.
+ */
+export function shouldRevalidate({
+  formMethod,
+  formData,
+  defaultShouldRevalidate,
+}: ShouldRevalidateFunctionArgs) {
+  if (formMethod && formMethod !== "GET") {
+    const intent = String(formData?.get("intent") ?? "");
+    if (intent === "preview" || intent === "prepare") {
+      return false;
+    }
+  }
+  return defaultShouldRevalidate;
+}
 
 function blockReasonLabel(reason: string | null): string | null {
   switch (reason) {
@@ -59,8 +83,6 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
 };
 
 export const action = async ({ request }: ActionFunctionArgs) => {
-  const { shop, admin } = await requireAdminAuth(request);
-  const shopRow = await ensureShop(shop);
   const form = await request.formData();
   const intent = String(form.get("intent") ?? "");
   const subscriberId = String(form.get("subscriberId") ?? "");
@@ -71,6 +93,9 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   }
 
   try {
+    const { shop, admin } = await requireAdminAuth(request);
+    const shopRow = await ensureShop(shop);
+
     if (intent === "preview") {
       const selection = await previewRandomSelection({
         shopId: shopRow.id,
@@ -78,20 +103,23 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         batchSize,
         inStockOnly: shopRow.automationSettings?.inStockOnly !== false,
       });
+      // Plain JSON only — Prisma Decimal / raw-query values must be strings
+      // so the fetcher response never trips React Router serialization.
       return {
         ok: true,
         intent,
         selection: selection
           ? {
-              cycleNumber: selection.cycleNumber,
-              startedNewCycle: selection.startedNewCycle,
+              cycleNumber: Number(selection.cycleNumber),
+              startedNewCycle: Boolean(selection.startedNewCycle),
               products: selection.products.map((p) => ({
-                id: p.id,
-                title: p.title,
-                handle: p.handle,
-                imageUrl: p.imageUrl,
-                price: p.priceMin?.toString() ?? null,
-                currencyCode: p.currencyCode,
+                id: String(p.id),
+                title: String(p.title ?? ""),
+                handle: p.handle != null ? String(p.handle) : null,
+                imageUrl: p.imageUrl != null ? String(p.imageUrl) : null,
+                price: p.priceMin != null ? String(p.priceMin) : null,
+                currencyCode:
+                  p.currencyCode != null ? String(p.currencyCode) : null,
               })),
             }
           : null,
@@ -137,6 +165,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       };
     }
   } catch (error) {
+    if (error instanceof Response) throw error;
+    throwReauthorizeIfSessionInvalid(error);
     const message =
       error instanceof Error ? error.message : "Selection failed";
     const friendly =
@@ -175,6 +205,10 @@ export default function RandomSelectionPage() {
   }, [query]);
 
   useEffect(() => {
+    // Skip while an action is in flight so we don't contend for the Workers
+    // Prisma pool (max:1). Do not depend on actionFetcher.state — becoming
+    // idle again must not trigger another load (that reintroduces the race).
+    if (actionFetcher.state !== "idle") return;
     const params = new URLSearchParams();
     if (debouncedQuery) params.set("q", debouncedQuery);
     if (page > 1) params.set("page", String(page));
@@ -465,6 +499,11 @@ export default function RandomSelectionPage() {
             Run a preview to see products before reservation. Preview does not
             write history or tags.
           </s-banner>
+        ) : preview.products.length === 0 ? (
+          <s-banner tone="warning" heading="No eligible products">
+            Nothing to show for this customer right now. Sync products or check
+            eligibility, then try again.
+          </s-banner>
         ) : (
           <s-stack direction="block" gap="base">
             <s-paragraph>
@@ -480,18 +519,14 @@ export default function RandomSelectionPage() {
                 borderRadius="base"
               >
                 <s-stack direction="inline" gap="base">
-                  {p.imageUrl ? (
-                    <s-thumbnail
-                      src={p.imageUrl}
-                      alt={p.title}
-                      size="small"
-                    />
-                  ) : (
-                    <s-thumbnail alt="" size="small" />
-                  )}
+                  <s-thumbnail
+                    src={p.imageUrl ?? undefined}
+                    alt={p.title || "Product"}
+                    size="small"
+                  />
                   <s-stack direction="block" gap="small-200">
                     <s-paragraph>
-                      <strong>{p.title}</strong>
+                      <strong>{p.title || "Untitled product"}</strong>
                     </s-paragraph>
                     <s-text color="subdued">
                       {p.handle ? `xloxi-pick:${p.handle}` : "missing handle"}
