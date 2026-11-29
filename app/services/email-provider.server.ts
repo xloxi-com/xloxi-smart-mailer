@@ -103,11 +103,14 @@ export function isEmailSendingEnabled(): boolean {
 }
 
 export function isEmailProviderApproved(): boolean {
-  return process.env.EMAIL_PROVIDER_APPROVED === "true";
+  // Cast: wrangler types may narrow EMAIL_PROVIDER_APPROVED to literal "false".
+  return String(process.env.EMAIL_PROVIDER_APPROVED ?? "") === "true";
 }
 
 export function getConfiguredProviderKind(): string {
-  return (process.env.EMAIL_PROVIDER ?? "dry_run").trim().toLowerCase();
+  return String(process.env.EMAIL_PROVIDER ?? "dry_run")
+    .trim()
+    .toLowerCase();
 }
 
 /**

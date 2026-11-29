@@ -33,7 +33,7 @@ describe("email delivery integration (mock provider)", () => {
 
   beforeAll(async () => {
     process.env.EMAIL_SENDING_ENABLED = "false";
-    process.env.EMAIL_PROVIDER = "mock";
+    (process.env as Record<string, string | undefined>).EMAIL_PROVIDER = "mock";
     process.env.UNSUBSCRIBE_SIGNING_SECRET = "test-unsub-secret";
     process.env.SHOPIFY_APP_URL = "https://app.example.com";
 

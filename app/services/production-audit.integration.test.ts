@@ -49,7 +49,7 @@ describe("production readiness audit workflows", () => {
 
   beforeAll(async () => {
     process.env.EMAIL_SENDING_ENABLED = "false";
-    process.env.EMAIL_PROVIDER = "mock";
+    (process.env as Record<string, string | undefined>).EMAIL_PROVIDER = "mock";
     process.env.SHOPIFY_APP_URL = "https://app.example.com";
     process.env.UNSUBSCRIBE_SIGNING_SECRET = "prod-audit-secret";
 

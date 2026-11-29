@@ -31,7 +31,7 @@ describe("security audit", () => {
   beforeAll(async () => {
     process.env.UNSUBSCRIBE_SIGNING_SECRET = "security-audit-secret";
     process.env.SHOPIFY_APP_URL = "https://app.example.com";
-    process.env.EMAIL_PROVIDER = "mock";
+    (process.env as Record<string, string | undefined>).EMAIL_PROVIDER = "mock";
     process.env.NODE_ENV = "test";
 
     await prisma.shop.deleteMany({
