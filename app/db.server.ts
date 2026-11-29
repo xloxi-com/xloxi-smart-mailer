@@ -11,6 +11,11 @@ declare global {
   var prismaDatasourceUrl: string | undefined;
 }
 
+export type PrismaStore = {
+  client: InstanceType<typeof PrismaClient>;
+  pool: Pool;
+};
+
 function resolveDatasourceUrl(): string | undefined {
   const isDev = process.env.NODE_ENV !== "production";
   if (process.env.CLOUDFLARE_HYPERDRIVE === "1" && process.env.DATABASE_URL?.trim()) {
@@ -25,21 +30,24 @@ function resolveDatasourceUrl(): string | undefined {
 /**
  * Build Prisma + pg Pool.
  * Worker→Hyperdrive must use ssl:false (TLS is Hyperdrive→origin).
+ *
+ * Do NOT set allowExitOnIdle on Workers — it leaves the Pool unusable for
+ * later queries in the same isolate/request after an idle gap.
  */
 export function createPrismaClient(
   connectionString: string,
-): { client: InstanceType<typeof PrismaClient>; pool: Pool } {
+): PrismaStore {
   const log =
     process.env.NODE_ENV === "development"
       ? (["error", "warn"] as const)
       : (["error"] as const);
 
+  const isCf = process.env.RUNTIME_PLATFORM === "cloudflare";
   const pool = new Pool({
     connectionString,
-    max: 1,
-    connectionTimeoutMillis: 8_000,
-    idleTimeoutMillis: 5_000,
-    allowExitOnIdle: true,
+    // Auth is memoized; max:1 matches the proven health.ready pattern.
+    max: isCf ? 1 : 10,
+    connectionTimeoutMillis: 5_000,
     ssl: false,
   });
   const adapter = new PrismaPg(pool);
@@ -47,11 +55,7 @@ export function createPrismaClient(
   return { client, pool };
 }
 
-/**
- * Real PrismaClient for the current isolate (not a Proxy).
- * Must run after applyWorkerEnv so Hyperdrive URL is on process.env.
- */
-export function getPrismaClient(): InstanceType<typeof PrismaClient> {
+export function resolveWorkerDatasourceUrl(): string {
   const connectionString = resolveDatasourceUrl();
   if (!connectionString) {
     throw new Error(
@@ -60,6 +64,20 @@ export function getPrismaClient(): InstanceType<typeof PrismaClient> {
         : "DATABASE_URL is not set",
     );
   }
+  return connectionString;
+}
+
+export async function disposePrismaStore(store: PrismaStore): Promise<void> {
+  await store.client.$disconnect().catch(() => undefined);
+  await store.pool.end().catch(() => undefined);
+}
+
+/**
+ * Lazy PrismaClient. On Workers, create on first use inside the request
+ * (same timing as the working health.ready / local session probes).
+ */
+export function getPrismaClient(): InstanceType<typeof PrismaClient> {
+  const connectionString = resolveWorkerDatasourceUrl();
 
   if (
     global.prismaGlobal &&
@@ -84,7 +102,27 @@ export function initDb(): InstanceType<typeof PrismaClient> {
   return getPrismaClient();
 }
 
-/** Default export — real client (lazy). Avoid Proxy so tagged `$queryRaw` keeps correct `this`. */
+/** Snapshot current store for waitUntil disposal (Workers). */
+export function takePrismaStore(): PrismaStore | null {
+  if (!global.prismaGlobal || !global.prismaPoolGlobal) return null;
+  const store = {
+    client: global.prismaGlobal,
+    pool: global.prismaPoolGlobal,
+  };
+  global.prismaGlobal = undefined;
+  global.prismaPoolGlobal = undefined;
+  global.prismaDatasourceUrl = undefined;
+  return store;
+}
+
+export function resetPrismaClient(): void {
+  void global.prismaGlobal?.$disconnect().catch(() => undefined);
+  void global.prismaPoolGlobal?.end().catch(() => undefined);
+  global.prismaGlobal = undefined;
+  global.prismaPoolGlobal = undefined;
+  global.prismaDatasourceUrl = undefined;
+}
+
 export default new Proxy({} as InstanceType<typeof PrismaClient>, {
   get(_target, prop) {
     const client = getPrismaClient();
@@ -97,10 +135,6 @@ export default new Proxy({} as InstanceType<typeof PrismaClient>, {
 
 if (import.meta.hot) {
   import.meta.hot.dispose(() => {
-    void global.prismaGlobal?.$disconnect();
-    void global.prismaPoolGlobal?.end();
-    global.prismaGlobal = undefined;
-    global.prismaPoolGlobal = undefined;
-    global.prismaDatasourceUrl = undefined;
+    resetPrismaClient();
   });
 }

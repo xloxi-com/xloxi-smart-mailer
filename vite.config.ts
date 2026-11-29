@@ -4,6 +4,9 @@ import { reactRouter } from "@react-router/dev/vite";
 import { defineConfig, type UserConfig } from "vite";
 import tsconfigPaths from "vite-tsconfig-paths";
 
+/** Docker / Node / Vercel image builds set CF_BUILD=0 to skip the Workers plugin. */
+const useCloudflareBuild = process.env.CF_BUILD !== "0";
+
 // Related: https://github.com/remix-run/remix/issues/2835#issuecomment-1144102176
 // Replace the HOST env var with SHOPIFY_APP_URL so that it doesn't break the Vite server.
 if (
@@ -50,17 +53,21 @@ export default defineConfig({
     },
   },
   plugins: [
-    cloudflare({ viteEnvironment: { name: "ssr" } }),
+    ...(useCloudflareBuild
+      ? [cloudflare({ viteEnvironment: { name: "ssr" } })]
+      : []),
     reactRouter(),
     tsconfigPaths(),
   ],
   resolve: {
     // Runtime: ESM shim over wasm CJS client. Types: tsconfig paths → generated/.
+    // pg-native is an optional peer of `pg` and is unavailable on Workers.
     alias: {
       "@prisma/client": path.resolve(
         __dirname,
         "app/lib/prisma-client-shim.server.ts",
       ),
+      "pg-native": path.resolve(__dirname, "app/lib/empty-module.ts"),
     },
   },
   assetsInclude: ["**/*.wasm"],

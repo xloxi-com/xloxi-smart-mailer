@@ -26,6 +26,8 @@ COPY . .
 
 ENV NODE_ENV=production
 ENV SHOPIFY_APP_SKIP_ENV_VALIDATION=1
+# Node/Docker image — do not use the Cloudflare Workers Vite plugin.
+ENV CF_BUILD=0
 # Dummy URLs for prisma generate inside npm run build (no live DB in image build).
 ENV DATABASE_URL="postgresql://prisma:prisma@127.0.0.1:5432/prisma?schema=public"
 ENV DIRECT_URL="postgresql://prisma:prisma@127.0.0.1:5432/prisma?schema=public"

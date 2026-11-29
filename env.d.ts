@@ -12,7 +12,13 @@ declare namespace NodeJS {
     SHOP_CUSTOM_DOMAIN?: string;
     EMAIL_SENDING_ENABLED?: string;
     CRON_SECRET?: string;
+    JOBS_SHARED_SECRET?: string;
+    UNSUBSCRIBE_SIGNING_SECRET?: string;
     SHOPIFY_APP_SKIP_ENV_VALIDATION?: string;
     NODE_ENV?: string;
+    RUNTIME_PLATFORM?: string;
+    CLOUDFLARE_HYPERDRIVE?: string;
+    SCHEDULER_ENABLED?: string;
+    SCHEDULER_PLATFORM?: string;
   }
 }

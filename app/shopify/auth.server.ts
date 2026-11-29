@@ -28,6 +28,20 @@ export type AdminAuthContext = {
 };
 
 /**
+ * Deduplicate authenticate.admin across parallel React Router loaders.
+ * Parent + child often receive distinct Request instances, so key by token —
+ * not WeakMap(request). Double auth was hanging the Worker pg Pool.
+ */
+const adminAuthInflight = new Map<string, Promise<AdminAuthContext>>();
+
+function adminAuthCacheKey(request: Request): string {
+  const url = new URL(request.url);
+  const bearer = request.headers.get("authorization") ?? "";
+  const idToken = url.searchParams.get("id_token") ?? "";
+  return `${url.pathname}\0${bearer}\0${idToken}`;
+}
+
+/**
  * Authenticate an embedded Admin request via App Bridge session token
  * (authenticate.admin). Returns shop-isolated helpers.
  *
@@ -38,25 +52,40 @@ export async function requireAdminAuth(
   request: Request,
   options?: { expectedShop?: string | null },
 ): Promise<AdminAuthContext> {
-  const { admin, session } = await authenticate.admin(request);
-  const shop = assertShopMatchesSession(session.shop, options?.expectedShop);
-  const missingScopes = warnIfSessionMissingScopes({
-    shop,
-    scope: session.scope,
-  });
+  const key = adminAuthCacheKey(request);
+  let pending = adminAuthInflight.get(key);
+  if (!pending) {
+    pending = (async () => {
+      try {
+        const { admin, session } = await authenticate.admin(request);
+        const shop = normalizeShopDomain(session.shop);
+        const missingScopes = warnIfSessionMissingScopes({
+          shop,
+          scope: session.scope,
+        });
 
-  return {
-    shop,
-    session,
-    admin,
-    missingScopes,
-    graphql: (query, graphqlOptions) =>
-      adminGraphql(admin, query, {
-        ...graphqlOptions,
-        shop,
-        onUnauthorized: invalidateShopSessions,
-      }),
-  };
+        return {
+          shop,
+          session,
+          admin,
+          missingScopes,
+          graphql: (query, graphqlOptions) =>
+            adminGraphql(admin, query, {
+              ...graphqlOptions,
+              shop,
+              onUnauthorized: invalidateShopSessions,
+            }),
+        } satisfies AdminAuthContext;
+      } finally {
+        adminAuthInflight.delete(key);
+      }
+    })();
+    adminAuthInflight.set(key, pending);
+  }
+
+  const ctx = await pending;
+  assertShopMatchesSession(ctx.shop, options?.expectedShop);
+  return ctx;
 }
 
 /**

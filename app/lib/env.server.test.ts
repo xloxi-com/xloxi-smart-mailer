@@ -6,7 +6,7 @@ describe("assertEnvReady", () => {
 
   afterEach(() => {
     for (const key of Object.keys(process.env)) {
-      if (!(key in prev)) delete process.env[key];
+      if (!(key in prev)) Reflect.deleteProperty(process.env, key);
     }
     Object.assign(process.env, prev);
   });
@@ -19,9 +19,9 @@ describe("assertEnvReady", () => {
     process.env.DATABASE_URL = "postgresql://localhost/db";
     process.env.SCOPES =
       "read_products,read_inventory,read_customers,write_customers";
-    delete process.env.JOBS_SHARED_SECRET;
-    delete process.env.CRON_SECRET;
-    delete process.env.SHOPIFY_APP_SKIP_ENV_VALIDATION;
+    Reflect.deleteProperty(process.env, "JOBS_SHARED_SECRET");
+    Reflect.deleteProperty(process.env, "CRON_SECRET");
+    Reflect.deleteProperty(process.env, "SHOPIFY_APP_SKIP_ENV_VALIDATION");
 
     expect(() => assertEnvReady()).toThrow(/JOBS_SHARED_SECRET/);
   });
@@ -36,7 +36,7 @@ describe("assertEnvReady", () => {
     process.env.UNSUBSCRIBE_SIGNING_SECRET = "unsub";
     process.env.SCOPES =
       "read_products,read_inventory,read_customers,write_customers";
-    delete process.env.SHOPIFY_APP_SKIP_ENV_VALIDATION;
+    Reflect.deleteProperty(process.env, "SHOPIFY_APP_SKIP_ENV_VALIDATION");
 
     expect(assertEnvReady().SHOPIFY_API_KEY).toBe("key");
   });

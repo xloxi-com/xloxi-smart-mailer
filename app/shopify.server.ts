@@ -12,6 +12,11 @@ type ShopifyApp = ReturnType<typeof shopifyApp>;
 
 let shopifySingleton: ShopifyApp | null = null;
 
+/** Clear after a hung/canceled Worker request so session storage gets a fresh Prisma client. */
+export function resetShopifyApp(): void {
+  shopifySingleton = null;
+}
+
 /**
  * Lazy init — Cloudflare Workers evaluate the module graph at isolate start
  * before `applyWorkerEnv` copies secrets from bindings onto process.env.
@@ -40,8 +45,10 @@ function getShopify(): ShopifyApp {
     // Real PrismaClient (not Proxy) — required by session storage + tagged queries.
     sessionStorage: new PrismaSessionStorage(getPrismaClient()),
     distribution: AppDistribution.SingleMerchant,
+    // Token refresh during authenticate.admin has hung Workers Free isolates
+    // (cross-request promise cancellation). Keep offline sessions stable.
     future: {
-      expiringOfflineAccessTokens: true,
+      expiringOfflineAccessTokens: false,
     },
     ...(env.SHOP_CUSTOM_DOMAIN
       ? { customShopDomains: [env.SHOP_CUSTOM_DOMAIN] }

@@ -13,9 +13,9 @@ describe("authorizeJobsRequest", () => {
   });
 
   it("denies requests when no secret is configured", () => {
-    delete process.env.JOBS_SHARED_SECRET;
-    delete process.env.CRON_SECRET;
-    delete process.env.JOBS_ALLOW_INSECURE;
+    Reflect.deleteProperty(process.env, "JOBS_SHARED_SECRET");
+    Reflect.deleteProperty(process.env, "CRON_SECRET");
+    Reflect.deleteProperty(process.env, "JOBS_ALLOW_INSECURE");
     process.env.NODE_ENV = "development";
 
     expect(
@@ -24,8 +24,8 @@ describe("authorizeJobsRequest", () => {
   });
 
   it("denies production requests without a secret even if insecure flag is set", () => {
-    delete process.env.JOBS_SHARED_SECRET;
-    delete process.env.CRON_SECRET;
+    Reflect.deleteProperty(process.env, "JOBS_SHARED_SECRET");
+    Reflect.deleteProperty(process.env, "CRON_SECRET");
     process.env.JOBS_ALLOW_INSECURE = "true";
     process.env.NODE_ENV = "production";
 
@@ -35,8 +35,8 @@ describe("authorizeJobsRequest", () => {
   });
 
   it("allows insecure opt-in only outside production", () => {
-    delete process.env.JOBS_SHARED_SECRET;
-    delete process.env.CRON_SECRET;
+    Reflect.deleteProperty(process.env, "JOBS_SHARED_SECRET");
+    Reflect.deleteProperty(process.env, "CRON_SECRET");
     process.env.JOBS_ALLOW_INSECURE = "true";
     process.env.NODE_ENV = "test";
 

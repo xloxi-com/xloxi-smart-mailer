@@ -41,8 +41,8 @@
   },
   "dependencies": {
     "@cloudflare/vite-plugin": "^1.70.2",
-    "@prisma/adapter-pg": "^6.19.3",
-    "@prisma/client": "^6.16.3",
+    "@prisma/adapter-pg": "6.19.3",
+    "@prisma/client": "6.19.3",
     "@react-router/dev": "7.18.2",
     "@react-router/fs-routes": "7.18.2",
     "@react-router/node": "7.18.2",
@@ -52,7 +52,7 @@
     "@shopify/shopify-app-session-storage-prisma": "^11.0.0",
     "isbot": "^5.1.31",
     "pg": "^8.16.3",
-    "prisma": "^6.16.3",
+    "prisma": "6.19.3",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-router": "7.18.2",
@@ -83,15 +83,14 @@
     "vite": "^6.3.6",
     "vitest": "^3.2.7"
   },
-  "workspaces": [
-    "extensions/*"
-  ],
   "trustedDependencies": [
     "@shopify/plugin-cloudflare"
   ],
   "overrides": {
     "p-map": "^4.0.0",
-    "qs": "^6.16.0"
+    "qs": "^6.16.0",
+    "@prisma/client": "6.19.3",
+    "prisma": "6.19.3"
   },
   "resolutions": {
     "qs": "^6.16.0"

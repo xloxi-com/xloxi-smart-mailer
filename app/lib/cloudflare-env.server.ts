@@ -47,22 +47,24 @@ const STRING_KEYS = [
 ] as const;
 
 export function applyWorkerEnv(env: CloudflareWorkerEnv): void {
+  // Wrangler-generated ProcessEnv uses literal unions (e.g. SCHEDULER_PLATFORM);
+  // cast so runtime secret/var copies type-check cleanly.
+  const procEnv = process.env as Record<string, string | undefined>;
   for (const key of STRING_KEYS) {
     const value = env[key];
     if (typeof value === "string" && value.length > 0) {
-      process.env[key] = value;
+      procEnv[key] = value;
     }
   }
 
   // Prefer Hyperdrive connection string for Prisma on Workers.
   const hyperdriveUrl = env.HYPERDRIVE?.connectionString?.trim();
   if (hyperdriveUrl) {
-    process.env.DATABASE_URL = hyperdriveUrl;
-    process.env.CLOUDFLARE_HYPERDRIVE = "1";
+    procEnv.DATABASE_URL = hyperdriveUrl;
+    procEnv.CLOUDFLARE_HYPERDRIVE = "1";
   }
 
-  (process.env as Record<string, string | undefined>).RUNTIME_PLATFORM =
-    "cloudflare";
+  procEnv.RUNTIME_PLATFORM = "cloudflare";
 }
 
 export function isSchedulerEnabled(env?: CloudflareWorkerEnv): boolean {

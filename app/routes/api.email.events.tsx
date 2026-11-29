@@ -25,7 +25,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     forceKind: configured === "mock" ? "mock" : undefined,
   });
 
-  const verified = await provider.verifyWebhook(request.clone());
+  // Workers Request generics differ from undici Request expected by providers.
+  const verified = await provider.verifyWebhook(request.clone() as Request);
   if (!verified.ok) {
     logger.warn("email_provider_webhook_rejected", {
       provider: provider.name,
