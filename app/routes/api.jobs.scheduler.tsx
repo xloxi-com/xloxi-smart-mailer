@@ -4,19 +4,22 @@ import { logger } from "../lib/logging.server";
 import { runEmailScheduler } from "../services/scheduler.server";
 
 /**
- * Cloud Scheduler target (every 5 minutes).
- * Authenticate with JOBS_SHARED_SECRET / OIDC service account.
+ * Mon/Thu schedule ticker (Vercel cron + self-chain continuations).
+ * Authenticate with JOBS_SHARED_SECRET / CRON_SECRET.
  */
 async function run(request: Request) {
   if (!authorizeJobsRequest(request)) {
     return Response.json({ error: "unauthorized" }, { status: 401 });
   }
 
-  const result = await runEmailScheduler();
+  const result = await runEmailScheduler({
+    requestUrl: request.url,
+  });
   logger.info("api_jobs_scheduler", {
     locked: result.locked,
     reserved: result.metrics.accepted,
     workerId: result.workerId,
+    continue: result.continueUrls.length,
   });
   return Response.json(result);
 }

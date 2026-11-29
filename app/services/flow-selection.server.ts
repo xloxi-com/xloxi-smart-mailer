@@ -873,8 +873,8 @@ export async function acknowledgeFlowBatch(options: {
 }
 
 /**
- * Optional app-managed scheduler: tag due subscribers with xloxi-request
- * in chunks of 100 to avoid Flow Get customer data starvation.
+ * Optional app-managed scheduler helper: tag one due page (≤100) with xloxi-request.
+ * Prefer runEmailScheduler for full cursor + ScheduleRun resume.
  */
 export async function tagDueSubscribersWithRequest(options: {
   client: AdminGraphqlClient;
@@ -882,22 +882,16 @@ export async function tagDueSubscribersWithRequest(options: {
   shopId: string;
   limit?: number;
 }): Promise<{ tagged: number; skipped: number }> {
-  const limit = Math.min(100, Math.max(1, options.limit ?? 50));
-  const due = await prisma.subscriber.findMany({
-    where: {
-      shopId: options.shopId,
-      deletedAt: null,
-      eligible: true,
-      isSuppressed: false,
-      paused: false,
-      marketingConsentState: MarketingConsentState.SUBSCRIBED,
-      OR: [{ nextEmailAt: null }, { nextEmailAt: { lte: new Date() } }],
-      // Avoid re-tagging customers who already have a pending Flow batch.
-      pendingBatchId: null,
-    },
-    orderBy: [{ nextEmailAt: "asc" }, { id: "asc" }],
-    take: limit,
-    select: { id: true, shopifyCustomerGid: true },
+  const { fetchDueSubscriberPage, SCHEDULE_PAGE_SIZE } = await import(
+    "./schedule-audience.server"
+  );
+  const limit = Math.min(
+    SCHEDULE_PAGE_SIZE,
+    Math.max(1, options.limit ?? SCHEDULE_PAGE_SIZE),
+  );
+  const due = await fetchDueSubscriberPage({
+    shopId: options.shopId,
+    pageSize: limit,
   });
 
   let tagged = 0;

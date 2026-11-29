@@ -1,14 +1,18 @@
 /**
- * Optional app-managed scheduler for large subscriber lists.
+ * Scalable Mon/Thu app scheduler (Vercel Hobby–compatible).
  *
- * Instead of sending email, tags due subscribers with xloxi-request (max 100
- * per run) so Shopify Flow / the customers/update webhook drives selection.
- * Requires AutomationSettings.appSchedulerEnabled = true.
+ * - Tags due subscribers with xloxi-request in pages of 100 (Flow-aligned).
+ * - Persists ScheduleRun cursor; resumes until the due audience is exhausted.
+ * - Soft hourly/daily caps DEFER work — they never permanently exclude anyone.
+ * - Self-chains via waitUntil + authenticated HTTP when more pages remain.
+ * - Does not send email; Shopify Messaging + Flow Workflow B deliver.
  */
-import type { Shop, AutomationSettings } from "@prisma/client";
+import type { AutomationSettings, ScheduleRun, Shop } from "@prisma/client";
+import { waitUntil } from "@vercel/functions";
 import prisma from "../db.server";
 import { logger } from "../lib/logging.server";
-import { MarketingConsentState } from "../lib/prisma.server";
+import { ScheduleRunStatus } from "../lib/prisma.server";
+import { SCHEDULE_WEEKDAYS_UTC } from "./consent.server";
 import {
   createWorkerId,
   DURABLE_LOCKS,
@@ -20,22 +24,43 @@ import {
   tryDurableLock,
   type WorkerMetrics,
 } from "./job-queue.server";
-import { tagDueSubscribersWithRequest } from "./flow-selection.server";
-import { SCHEDULE_WEEKDAYS_UTC } from "./consent.server";
+import {
+  countDueSubscribers,
+  countTaggedSince,
+  encodeDueCursor,
+  fetchDueSubscriberPage,
+  SCHEDULE_PAGE_SIZE,
+  scheduleDateUtc,
+  type DueCursor,
+  type DueSubscriberRow,
+} from "./schedule-audience.server";
+import { XLOXI_TAG_REQUEST } from "./flow-tags.server";
+import type { AdminGraphqlClient } from "../shopify/admin-graphql.server";
 
 export const DEFAULT_INTERVAL_HOURS = 72;
 export const SCHEDULER_TICK_MINUTES = 5;
+/** Stay under typical Hobby serverless limits while still paging 100. */
+export const SCHEDULER_TICK_BUDGET_MS = 8_000;
+export const SCHEDULER_TAG_CONCURRENCY = 5;
+export const SCHEDULER_CHAIN_DELAY_MS = 750;
+
+export type TagRequestFn = (row: DueSubscriberRow) => Promise<void>;
 
 export type SchedulerShopResult = {
   shopId: string;
   shopDomain: string;
+  scheduleRunId: string | null;
+  scheduleDate: string | null;
   dueFound: number;
   reserved: number;
   skippedNoProducts: number;
   skippedIneligible: number;
   skippedActiveJob: number;
   skippedLimit: number;
+  deferred: number;
   errors: number;
+  hasMore: boolean;
+  status: string | null;
 };
 
 export type SchedulerRunResult = {
@@ -43,17 +68,18 @@ export type SchedulerRunResult = {
   shops: SchedulerShopResult[];
   metrics: WorkerMetrics;
   workerId: string;
+  continueUrls: string[];
 };
-
-function intervalMs(intervalDays: number): number {
-  return Math.max(intervalDays, 1) * 24 * 60 * 60 * 1000;
-}
 
 export function buildScheduleIdempotencyKey(
   subscriberId: string,
   nextEmailAt: Date,
 ): string {
   return `flow-request:${subscriberId}:${nextEmailAt.toISOString()}`;
+}
+
+function intervalMs(intervalDays: number): number {
+  return Math.max(intervalDays, 1) * 24 * 60 * 60 * 1000;
 }
 
 type ShopRow = Shop & { automationSettings: AutomationSettings | null };
@@ -74,103 +100,475 @@ async function listSchedulableShops(shopId?: string): Promise<ShopRow[]> {
   });
 }
 
+function isMonThuUtc(now: Date): boolean {
+  return (SCHEDULE_WEEKDAYS_UTC as readonly number[]).includes(
+    now.getUTCDay(),
+  );
+}
+
+async function refreshRunCounters(run: ScheduleRun): Promise<ScheduleRun> {
+  const dayStart = new Date(`${run.scheduleDate}T00:00:00.000Z`);
+  const [processing, acknowledged, failed, deferred] = await Promise.all([
+    prisma.emailJob.count({
+      where: {
+        shopId: run.shopId,
+        flowStatus: { in: ["PENDING", "READY"] },
+        createdAt: { gte: dayStart },
+      },
+    }),
+    prisma.emailJob.count({
+      where: {
+        shopId: run.shopId,
+        flowStatus: "ACKNOWLEDGED",
+        acknowledgedAt: { gte: dayStart },
+      },
+    }),
+    prisma.emailJob.count({
+      where: {
+        shopId: run.shopId,
+        OR: [{ flowStatus: "FAILED" }, { status: "FAILED" }],
+        createdAt: { gte: dayStart },
+      },
+    }),
+    countDueSubscribers(run.shopId),
+  ]);
+
+  return prisma.scheduleRun.update({
+    where: { id: run.id },
+    data: { processing, acknowledged, failed, deferred },
+  });
+}
+
+async function openOrResumeScheduleRun(options: {
+  shopId: string;
+  now: Date;
+  pageSize: number;
+}): Promise<ScheduleRun> {
+  const scheduleDate = scheduleDateUtc(options.now);
+  const eligibleTotal = await countDueSubscribers(options.shopId, options.now);
+
+  const existing = await prisma.scheduleRun.findUnique({
+    where: {
+      shopId_scheduleDate: {
+        shopId: options.shopId,
+        scheduleDate,
+      },
+    },
+  });
+
+  if (existing) {
+    if (
+      existing.status === ScheduleRunStatus.DEFERRED &&
+      existing.nextAttemptAt &&
+      existing.nextAttemptAt > options.now
+    ) {
+      return existing;
+    }
+    return prisma.scheduleRun.update({
+      where: { id: existing.id },
+      data: {
+        status: ScheduleRunStatus.RUNNING,
+        eligibleTotal: Math.max(existing.eligibleTotal, eligibleTotal),
+        pageSize: options.pageSize,
+        attemptCount: { increment: 1 },
+        startedAt: existing.startedAt ?? options.now,
+        nextAttemptAt: null,
+        lastError: null,
+        completedAt: null,
+      },
+    });
+  }
+
+  return prisma.scheduleRun.create({
+    data: {
+      shopId: options.shopId,
+      scheduleDate,
+      status: ScheduleRunStatus.RUNNING,
+      pageSize: options.pageSize,
+      eligibleTotal,
+      attemptCount: 1,
+      startedAt: options.now,
+      deferred: eligibleTotal,
+    },
+  });
+}
+
+async function sleep(ms: number): Promise<void> {
+  if (ms <= 0) return;
+  await new Promise((r) => setTimeout(r, ms));
+}
+
+export async function tagDuePage(options: {
+  rows: DueSubscriberRow[];
+  tagRequest: TagRequestFn;
+  budgetMs: number;
+  concurrency?: number;
+  onThrottle?: () => void;
+}): Promise<{
+  tagged: number;
+  failed: number;
+  lastSuccess: DueSubscriberRow | null;
+  timedOut: boolean;
+  throttled: boolean;
+}> {
+  const concurrency = Math.max(1, options.concurrency ?? SCHEDULER_TAG_CONCURRENCY);
+  const started = Date.now();
+  let tagged = 0;
+  let failed = 0;
+  let lastSuccess: DueSubscriberRow | null = null;
+  let timedOut = false;
+  let throttled = false;
+  let backoffMs = 250;
+
+  for (let i = 0; i < options.rows.length; i += concurrency) {
+    if (Date.now() - started >= options.budgetMs) {
+      timedOut = true;
+      break;
+    }
+    const chunk = options.rows.slice(i, i + concurrency);
+    const results = await Promise.allSettled(
+      chunk.map(async (row) => {
+        await options.tagRequest(row);
+        return row;
+      }),
+    );
+
+    for (const result of results) {
+      if (result.status === "fulfilled") {
+        tagged += 1;
+        lastSuccess = result.value;
+        backoffMs = 250;
+      } else {
+        failed += 1;
+        const message =
+          result.reason instanceof Error
+            ? result.reason.message
+            : String(result.reason ?? "");
+        if (/throttl|429|rate.?limit/i.test(message)) {
+          throttled = true;
+          options.onThrottle?.();
+          await sleep(backoffMs);
+          backoffMs = Math.min(backoffMs * 2, 8_000);
+        }
+      }
+    }
+  }
+
+  return { tagged, failed, lastSuccess, timedOut, throttled };
+}
+
+async function softThrottleRemaining(options: {
+  shopId: string;
+  settings: AutomationSettings;
+  now: Date;
+  scheduleDate: string;
+  alreadyQueuedThisRun: number;
+  pageSize: number;
+}): Promise<{ allowed: number; reason: string | null }> {
+  const dayRun = await prisma.scheduleRun.findUnique({
+    where: {
+      shopId_scheduleDate: {
+        shopId: options.shopId,
+        scheduleDate: options.scheduleDate,
+      },
+    },
+    select: { queued: true, startedAt: true },
+  });
+  const dayQueued = dayRun?.queued ?? 0;
+  // Within an open run, treat queued volume as the hourly window signal too.
+  const hourQueued =
+    dayRun?.startedAt &&
+    options.now.getTime() - dayRun.startedAt.getTime() <= 60 * 60 * 1000
+      ? dayQueued
+      : await countTaggedSince(
+          options.shopId,
+          new Date(options.now.getTime() - 60 * 60 * 1000),
+        );
+
+  const hourLeft = Math.max(
+    0,
+    options.settings.maxEmailsPerHour - hourQueued - options.alreadyQueuedThisRun,
+  );
+  const dayLeft = Math.max(
+    0,
+    options.settings.maxEmailsPerDay - dayQueued - options.alreadyQueuedThisRun,
+  );
+  const allowed = Math.min(options.pageSize, hourLeft, dayLeft);
+  if (allowed <= 0) {
+    if (dayLeft <= 0) return { allowed: 0, reason: "soft_daily_cap" };
+    if (hourLeft <= 0) return { allowed: 0, reason: "soft_hourly_cap" };
+  }
+  return { allowed, reason: null };
+}
+
+async function defaultTagRequest(
+  client: AdminGraphqlClient,
+  shopDomain: string,
+  row: DueSubscriberRow,
+): Promise<void> {
+  const { tagsAdd } = await import("./customer-tags-metafields.server");
+  await tagsAdd(client, shopDomain, row.shopifyCustomerGid, [XLOXI_TAG_REQUEST]);
+}
+
 async function scheduleShop(options: {
   shop: ShopRow;
   now: Date;
+  tagRequest?: TagRequestFn;
+  budgetMs?: number;
+  dryRun?: boolean;
 }): Promise<SchedulerShopResult> {
   const settings = options.shop.automationSettings!;
+  const pageSize = Math.min(
+    SCHEDULE_PAGE_SIZE,
+    Math.max(1, settings.maxEmailsPerRun ?? SCHEDULE_PAGE_SIZE),
+  );
   const result: SchedulerShopResult = {
     shopId: options.shop.id,
     shopDomain: options.shop.shopDomain,
+    scheduleRunId: null,
+    scheduleDate: null,
     dueFound: 0,
     reserved: 0,
     skippedNoProducts: 0,
     skippedIneligible: 0,
     skippedActiveJob: 0,
     skippedLimit: 0,
+    deferred: 0,
     errors: 0,
+    hasMore: false,
+    status: null,
   };
 
-  // Align with Workflow A (Mon/Thu UTC). Daily Hobby crons must not tag
-  // mid-week and create unintended Messaging sends.
-  const weekday = options.now.getUTCDay();
-  if (!(SCHEDULE_WEEKDAYS_UTC as readonly number[]).includes(weekday)) {
+  if (!isMonThuUtc(options.now)) {
     logger.info("scheduler_skipped_off_mon_thu", {
       shop: options.shop.shopDomain,
-      weekday,
+      weekday: options.now.getUTCDay(),
     });
     return result;
   }
 
-  const limit = Math.min(100, Math.max(1, settings.maxEmailsPerRun ?? 50));
+  let run = await openOrResumeScheduleRun({
+    shopId: options.shop.id,
+    now: options.now,
+    pageSize,
+  });
+  result.scheduleRunId = run.id;
+  result.scheduleDate = run.scheduleDate;
+  result.dueFound = run.eligibleTotal;
 
-  const dueCount = await prisma.subscriber.count({
-    where: {
-      shopId: options.shop.id,
-      eligible: true,
-      isSuppressed: false,
-      paused: false,
-      deletedAt: null,
-      marketingConsentState: MarketingConsentState.SUBSCRIBED,
-      OR: [{ nextEmailAt: null }, { nextEmailAt: { lte: options.now } }],
-      pendingBatchId: null,
+  if (
+    run.status === ScheduleRunStatus.DEFERRED &&
+    run.nextAttemptAt &&
+    run.nextAttemptAt > options.now
+  ) {
+    result.hasMore = true;
+    result.deferred = run.deferred;
+    result.status = run.status;
+    result.skippedLimit = run.deferred;
+    return result;
+  }
+
+  const throttle = await softThrottleRemaining({
+    shopId: options.shop.id,
+    settings,
+    now: options.now,
+    scheduleDate: run.scheduleDate,
+    alreadyQueuedThisRun: 0,
+    pageSize,
+  });
+  if (throttle.allowed <= 0) {
+    const nextAttemptAt = new Date(options.now.getTime() + 60 * 60 * 1000);
+    run = await prisma.scheduleRun.update({
+      where: { id: run.id },
+      data: {
+        status: ScheduleRunStatus.DEFERRED,
+        nextAttemptAt,
+        lastError: throttle.reason,
+        deferred: await countDueSubscribers(options.shop.id, options.now),
+      },
+    });
+    result.hasMore = true;
+    result.deferred = run.deferred;
+    result.skippedLimit = run.deferred;
+    result.status = run.status;
+    logger.info("scheduler_soft_cap_deferred", {
+      shop: options.shop.shopDomain,
+      reason: throttle.reason,
+      nextAttemptAt: nextAttemptAt.toISOString(),
+    });
+    return result;
+  }
+
+  const cursor: DueCursor | null =
+    run.cursorSubscriberId != null
+      ? {
+          id: run.cursorSubscriberId,
+          nextEmailAt: run.cursorNextEmailAt
+            ? new Date(run.cursorNextEmailAt)
+            : null,
+        }
+      : null;
+
+  const page = await fetchDueSubscriberPage({
+    shopId: options.shop.id,
+    now: options.now,
+    pageSize: Math.min(pageSize, throttle.allowed),
+    cursor,
+  });
+
+  if (page.length === 0) {
+    run = await refreshRunCounters(run);
+    run = await prisma.scheduleRun.update({
+      where: { id: run.id },
+      data: {
+        status: ScheduleRunStatus.COMPLETED,
+        deferred: 0,
+        completedAt: options.now,
+        nextAttemptAt: null,
+        lastError: null,
+      },
+    });
+    result.status = run.status;
+    result.deferred = 0;
+    return result;
+  }
+
+  let tagRequest = options.tagRequest;
+  if (!tagRequest) {
+    if (options.dryRun) {
+      tagRequest = async () => undefined;
+    } else {
+      const { getOfflineAdmin } = await import("../shopify/offline-admin.server");
+      const { admin } = await getOfflineAdmin(options.shop.shopDomain);
+      tagRequest = (row) =>
+        defaultTagRequest(admin, options.shop.shopDomain, row);
+    }
+  }
+
+  const tagged = await tagDuePage({
+    rows: page,
+    tagRequest,
+    budgetMs: options.budgetMs ?? SCHEDULER_TICK_BUDGET_MS,
+    concurrency: SCHEDULER_TAG_CONCURRENCY,
+  });
+
+  result.reserved = tagged.tagged;
+  result.errors += tagged.failed;
+
+  const last = tagged.lastSuccess ?? page[page.length - 1]!;
+  const encoded = encodeDueCursor(last);
+  const dueRemaining = await countDueSubscribers(options.shop.id, options.now);
+  const finishedPage =
+    !tagged.timedOut && page.length < Math.min(pageSize, throttle.allowed);
+  const hasMore = dueRemaining > 0 && !finishedPage;
+
+  let status: ScheduleRun["status"] = ScheduleRunStatus.RUNNING;
+  let nextAttemptAt: Date | null = null;
+  let lastError: string | null = null;
+
+  if (dueRemaining === 0) {
+    status = ScheduleRunStatus.COMPLETED;
+  } else if (tagged.throttled) {
+    status = ScheduleRunStatus.DEFERRED;
+    nextAttemptAt = new Date(options.now.getTime() + 60 * 60 * 1000);
+    lastError = "shopify_rate_limited";
+  } else if (hasMore) {
+    status = ScheduleRunStatus.RUNNING;
+    nextAttemptAt = new Date(options.now.getTime() + SCHEDULER_CHAIN_DELAY_MS);
+  }
+
+  run = await prisma.scheduleRun.update({
+    where: { id: run.id },
+    data: {
+      status,
+      cursorSubscriberId: encoded.id,
+      cursorNextEmailAt: encoded.nextEmailAt
+        ? encoded.nextEmailAt.toISOString()
+        : "",
+      queued: { increment: tagged.tagged },
+      failed: { increment: tagged.failed },
+      deferred: dueRemaining,
+      eligibleTotal: Math.max(run.eligibleTotal, run.queued + tagged.tagged + dueRemaining),
+      nextAttemptAt,
+      lastError,
+      completedAt: status === ScheduleRunStatus.COMPLETED ? options.now : null,
     },
   });
-  result.dueFound = dueCount;
+  run = await refreshRunCounters(run);
 
-  try {
-    // Lazy import — avoids loading shopify.server during unit/integration collect.
-    const { getOfflineAdmin } = await import("../shopify/offline-admin.server");
-    const { admin } = await getOfflineAdmin(options.shop.shopDomain);
-    const tagged = await tagDueSubscribersWithRequest({
-      client: admin,
-      shopDomain: options.shop.shopDomain,
-      shopId: options.shop.id,
-      limit,
-    });
-    result.reserved = tagged.tagged;
-    result.skippedIneligible = tagged.skipped;
-    // Overflow beyond this tick (and beyond Flow's 100 Get-customer cap)
-    // is picked up on the next Mon/Thu scheduler run (ordered by nextEmailAt).
-    if (dueCount > tagged.tagged) {
-      result.skippedLimit = dueCount - tagged.tagged;
-      logger.info("scheduler_overflow_deferred", {
-        shop: options.shop.shopDomain,
-        dueFound: dueCount,
-        tagged: tagged.tagged,
-        deferred: result.skippedLimit,
-      });
-    }
-  } catch (error) {
-    result.errors += 1;
-    logger.error("scheduler_tag_failed", {
-      shop: options.shop.shopDomain,
-      name: error instanceof Error ? error.name : "unknown",
-    });
-  }
+  result.hasMore = dueRemaining > 0;
+  result.deferred = dueRemaining;
+  result.skippedLimit = dueRemaining;
+  result.status = run.status;
+
+  logger.info("scheduler_page_complete", {
+    shop: options.shop.shopDomain,
+    scheduleRunId: run.id,
+    tagged: tagged.tagged,
+    failed: tagged.failed,
+    dueRemaining,
+    status: run.status,
+    timedOut: tagged.timedOut,
+  });
 
   return result;
 }
 
-/** @deprecated name kept for worker routes — now tags Flow requests only. */
+function jobsAuthHeaders(): HeadersInit {
+  const secret =
+    process.env.JOBS_SHARED_SECRET?.trim() ||
+    process.env.CRON_SECRET?.trim() ||
+    "";
+  return secret
+    ? {
+        Authorization: `Bearer ${secret}`,
+        "x-jobs-secret": secret,
+        "x-xloxi-schedule-continue": "1",
+      }
+    : { "x-xloxi-schedule-continue": "1" };
+}
+
+/** Chain another tick while this isolate is still alive (Vercel Hobby-safe). */
+export function chainSchedulerContinuation(
+  requestUrl: string,
+  continueUrls: string[],
+): void {
+  for (const pathOrAbsolute of continueUrls) {
+    const target = new URL(pathOrAbsolute, requestUrl);
+    waitUntil(
+      (async () => {
+        await sleep(SCHEDULER_CHAIN_DELAY_MS);
+        try {
+          await fetch(target, {
+            method: "POST",
+            headers: jobsAuthHeaders(),
+          });
+        } catch (error) {
+          logger.warn("scheduler_chain_failed", {
+            name: error instanceof Error ? error.name : "unknown",
+          });
+        }
+      })(),
+    );
+  }
+}
+
+export function schedulerLockIdForShop(shopId: string): string {
+  return `${DURABLE_LOCKS.scheduler}:${shopId}`;
+}
+
 export async function runEmailScheduler(options?: {
   now?: Date;
   shopId?: string;
   workerId?: string;
+  tagRequest?: TagRequestFn;
+  budgetMs?: number;
+  dryRun?: boolean;
+  requestUrl?: string;
 }): Promise<SchedulerRunResult> {
   const workerId = options?.workerId ?? createWorkerId("scheduler");
   const now = options?.now ?? new Date();
   const metrics = emptyWorkerMetrics();
-
-  const locked = await tryDurableLock({
-    lockId: DURABLE_LOCKS.scheduler,
-    owner: workerId,
-    ttlMs: 4 * 60 * 1000,
-  });
-  if (!locked) {
-    logger.warn("scheduler_overlap_skipped", { workerId });
-    return { locked: false, shops: [], metrics, workerId };
-  }
 
   const heartbeatId = await startWorkerHeartbeat({
     workerId,
@@ -179,30 +577,67 @@ export async function runEmailScheduler(options?: {
   });
 
   const shops: SchedulerShopResult[] = [];
+  const continueUrls: string[] = [];
+  let anyLocked = false;
 
   try {
     const targets = await listSchedulableShops(options?.shopId);
     for (const shop of targets) {
-      const shopResult = await scheduleShop({ shop, now });
-      shops.push(shopResult);
-      metrics.processed += shopResult.dueFound;
-      metrics.accepted += shopResult.reserved;
-      metrics.skipped +=
-        shopResult.skippedNoProducts +
-        shopResult.skippedIneligible +
-        shopResult.skippedActiveJob +
-        shopResult.skippedLimit;
-      metrics.errors += shopResult.errors;
-      await pulseWorkerHeartbeat(heartbeatId, metrics);
+      const lockId = schedulerLockIdForShop(shop.id);
+      const locked = await tryDurableLock({
+        lockId,
+        owner: workerId,
+        ttlMs: 4 * 60 * 1000,
+      });
+      if (!locked) {
+        logger.warn("scheduler_overlap_skipped", {
+          workerId,
+          shop: shop.shopDomain,
+        });
+        continue;
+      }
+      anyLocked = true;
+      try {
+        const shopResult = await scheduleShop({
+          shop,
+          now,
+          tagRequest: options?.tagRequest,
+          budgetMs: options?.budgetMs,
+          dryRun: options?.dryRun,
+        });
+        shops.push(shopResult);
+        metrics.processed += shopResult.dueFound;
+        metrics.accepted += shopResult.reserved;
+        metrics.skipped +=
+          shopResult.skippedNoProducts +
+          shopResult.skippedIneligible +
+          shopResult.skippedActiveJob +
+          shopResult.skippedLimit;
+        metrics.errors += shopResult.errors;
+        if (shopResult.hasMore) {
+          continueUrls.push("/api/jobs/scheduler");
+        }
+        await pulseWorkerHeartbeat(heartbeatId, metrics);
+      } finally {
+        await releaseDurableLock({ lockId, owner: workerId });
+      }
     }
+
+    // No eligible shops is still a successful tick (not an overlap).
+    if (targets.length === 0) anyLocked = true;
 
     await finishWorkerHeartbeat(heartbeatId, metrics, "succeeded");
     logger.info("scheduler_run_complete", {
       workerId,
       shopCount: shops.length,
       tagged: metrics.accepted,
-      mode: "flow_request_tags",
+      continue: continueUrls.length > 0,
+      mode: "flow_request_tags_cursor",
     });
+
+    if (options?.requestUrl && continueUrls.length > 0 && !options.dryRun) {
+      chainSchedulerContinuation(options.requestUrl, continueUrls);
+    }
   } catch (error) {
     metrics.errors += 1;
     const message = error instanceof Error ? error.message : "scheduler_failed";
@@ -212,14 +647,14 @@ export async function runEmailScheduler(options?: {
       name: error instanceof Error ? error.name : "unknown",
     });
     throw error;
-  } finally {
-    await releaseDurableLock({
-      lockId: DURABLE_LOCKS.scheduler,
-      owner: workerId,
-    });
   }
 
-  return { locked: true, shops, metrics, workerId };
+  if (!anyLocked) {
+    logger.warn("scheduler_overlap_skipped", { workerId });
+    return { locked: false, shops: [], metrics, workerId, continueUrls: [] };
+  }
+
+  return { locked: true, shops, metrics, workerId, continueUrls };
 }
 
-export { intervalMs };
+export { intervalMs, SCHEDULE_PAGE_SIZE };

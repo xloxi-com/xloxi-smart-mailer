@@ -54,9 +54,9 @@ export function readAutomationForm(form: FormData): AutomationFormFields {
     autoResetCycle: on("autoResetCycle"),
     testMode: on("testMode"),
     appSchedulerEnabled: on("appSchedulerEnabled"),
-    maxEmailsPerDay: clampInt(form.get("maxEmailsPerDay"), 1, 10000, 500),
-    maxEmailsPerHour: clampInt(form.get("maxEmailsPerHour"), 1, 5000, 200),
-    maxEmailsPerRun: clampInt(form.get("maxEmailsPerRun"), 1, 500, 50),
+    maxEmailsPerDay: clampInt(form.get("maxEmailsPerDay"), 1, 100000, 10000),
+    maxEmailsPerHour: clampInt(form.get("maxEmailsPerHour"), 1, 5000, 500),
+    maxEmailsPerRun: clampInt(form.get("maxEmailsPerRun"), 1, 100, 100),
   };
 }
 

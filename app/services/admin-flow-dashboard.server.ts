@@ -12,6 +12,7 @@ type DashboardCounts = {
   flow_triggered: number;
   flow_acknowledged: number;
   failed_batches: number;
+  due_subscribers: number;
 };
 
 function n(value: number | bigint | null | undefined): number {
@@ -26,8 +27,14 @@ function n(value: number | bigint | null | undefined): number {
 export async function getFlowDashboardStats(shopId: string) {
   const dayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
 
-  const [countsRow, shop, latestProductSync, latestCustomerSync, lastAck] =
-    await Promise.all([
+  const [
+    countsRow,
+    shop,
+    latestScheduleRun,
+    latestProductSync,
+    latestCustomerSync,
+    lastAck,
+  ] = await Promise.all([
       prisma.$queryRaw<DashboardCounts[]>`
         SELECT
           (SELECT COUNT(*)::int FROM "Product"
@@ -67,7 +74,17 @@ export async function getFlowDashboardStats(shopId: string) {
           (SELECT COUNT(*)::int FROM "EmailJob"
             WHERE "shopId" = ${shopId}
               AND ("flowStatus" = 'FAILED' OR status = 'FAILED')
-          ) AS failed_batches
+          ) AS failed_batches,
+          (SELECT COUNT(*)::int FROM "Subscriber"
+            WHERE "shopId" = ${shopId}
+              AND "deletedAt" IS NULL
+              AND eligible = true
+              AND "isSuppressed" = false
+              AND paused = false
+              AND "marketingConsentState" = 'SUBSCRIBED'
+              AND "pendingBatchId" IS NULL
+              AND ("nextEmailAt" IS NULL OR "nextEmailAt" <= NOW())
+          ) AS due_subscribers
       `,
       prisma.shop.findUniqueOrThrow({
         where: { id: shopId },
@@ -86,6 +103,10 @@ export async function getFlowDashboardStats(shopId: string) {
             },
           },
         },
+      }),
+      prisma.scheduleRun.findFirst({
+        where: { shopId },
+        orderBy: [{ scheduleDate: "desc" }, { updatedAt: "desc" }],
       }),
       prisma.syncJob.findFirst({
         where: { shopId, type: SyncJobType.PRODUCTS },
@@ -128,7 +149,27 @@ export async function getFlowDashboardStats(shopId: string) {
     flow_triggered: 0,
     flow_acknowledged: 0,
     failed_batches: 0,
+    due_subscribers: 0,
   };
+
+  const scheduleEligible = latestScheduleRun?.eligibleTotal ?? n(counts.due_subscribers);
+  const scheduleQueued = latestScheduleRun?.queued ?? 0;
+  const scheduleProcessing = latestScheduleRun?.processing ?? n(counts.pending_batches);
+  const scheduleAcknowledged = latestScheduleRun?.acknowledged ?? 0;
+  const scheduleFailed = latestScheduleRun?.failed ?? n(counts.failed_batches);
+  const scheduleDeferred = latestScheduleRun?.deferred ?? n(counts.due_subscribers);
+  const scheduleRemaining = scheduleDeferred;
+  const scheduleCompletionPct =
+    scheduleEligible > 0
+      ? Math.min(
+          100,
+          Math.round(
+            ((scheduleEligible - scheduleRemaining) / scheduleEligible) * 100,
+          ),
+        )
+      : latestScheduleRun?.status === "COMPLETED"
+        ? 100
+        : 0;
 
   return {
     totals: {
@@ -141,6 +182,21 @@ export async function getFlowDashboardStats(shopId: string) {
       flowTriggered: n(counts.flow_triggered),
       flowAcknowledged: n(counts.flow_acknowledged),
       failedBatches: n(counts.failed_batches),
+      dueSubscribers: n(counts.due_subscribers),
+    },
+    schedule: {
+      scheduleDate: latestScheduleRun?.scheduleDate ?? null,
+      status: latestScheduleRun?.status ?? null,
+      eligible: scheduleEligible,
+      queued: scheduleQueued,
+      processing: scheduleProcessing,
+      acknowledged: scheduleAcknowledged,
+      failed: scheduleFailed,
+      deferred: scheduleDeferred,
+      remaining: scheduleRemaining,
+      completionPct: scheduleCompletionPct,
+      // Acknowledgement is Flow processed_batch_id — not confirmed delivery.
+      acknowledgementIsNotDelivery: true as const,
     },
     sync: {
       lastSyncAt: shop.lastSyncAt?.toISOString() ?? null,

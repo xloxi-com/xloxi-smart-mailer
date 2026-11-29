@@ -109,14 +109,20 @@ describe("scheduler (Flow request tagging)", () => {
       where: { shopId },
       data: { appSchedulerEnabled: false },
     });
-    const result = await runEmailScheduler({ shopId });
+    const result = await runEmailScheduler({
+      shopId,
+      now: new Date("2026-11-30T14:00:00.000Z"),
+      dryRun: true,
+    });
     expect(result.locked).toBe(true);
     expect(result.shops).toHaveLength(0);
   });
 
   it("skips overlapping scheduler locks", async () => {
+    const { schedulerLockIdForShop } = await import("./scheduler.server");
+    const lockId = schedulerLockIdForShop(shopId);
     const locked = await tryDurableLock({
-      lockId: DURABLE_LOCKS.scheduler,
+      lockId,
       owner: "holder",
       ttlMs: 60_000,
     });
@@ -125,19 +131,25 @@ describe("scheduler (Flow request tagging)", () => {
       const result = await runEmailScheduler({
         shopId,
         workerId: "challenger",
+        now: new Date("2026-11-30T14:00:00.000Z"),
+        dryRun: true,
       });
       expect(result.locked).toBe(false);
     } finally {
       await releaseDurableLock({
-        lockId: DURABLE_LOCKS.scheduler,
+        lockId,
         owner: "holder",
       });
     }
   });
 
   it("does not create EmailJob rows (Messaging-only)", async () => {
-    // Without offline Admin session, tagging may error — but must not enqueue sends.
-    await runEmailScheduler({ shopId });
+    await runEmailScheduler({
+      shopId,
+      now: new Date("2026-11-30T14:00:00.000Z"),
+      dryRun: true,
+      tagRequest: async () => undefined,
+    });
     expect(await prisma.emailJob.count({ where: { shopId } })).toBe(0);
   });
 

@@ -18,6 +18,7 @@ import type {
   FlowBatchStatus as FlowBatchStatusType,
   MarketingConsentState as MarketingConsentStateType,
   PrismaClient as PrismaClientType,
+  ScheduleRunStatus as ScheduleRunStatusType,
   SuppressionReason as SuppressionReasonType,
   SyncJobStatus as SyncJobStatusType,
   SyncJobType as SyncJobTypeType,
@@ -86,3 +87,7 @@ export { AuditAction };
 const FlowBatchStatus = prismaPackage.FlowBatchStatus;
 type FlowBatchStatus = FlowBatchStatusType;
 export { FlowBatchStatus };
+
+const ScheduleRunStatus = prismaPackage.ScheduleRunStatus;
+type ScheduleRunStatus = ScheduleRunStatusType;
+export { ScheduleRunStatus };

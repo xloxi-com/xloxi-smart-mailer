@@ -31,7 +31,10 @@ Create via **Shopify Flow Integration → Test integration (metafields)** in the
 2. **Get customer data** — filter marketing email consent = **Subscribed**.  
    Shopify limits **100 customers per Get customer data action**. For larger lists:
    - Chain multiple Get customer data steps with filters / offsets, **or**
-   - Enable the optional **app scheduler** in Automation (tags due subscribers with `xloxi-request` in chunks of ≤100).
+   - Enable the optional **app scheduler** in Automation. It tags due subscribers with
+     `xloxi-request` in cursor pages of ≤100, persists a `ScheduleRun`, and self-chains
+     until the Mon/Thu audience is complete (soft hourly/daily caps only **defer** work —
+     they never permanently exclude eligible subscribers).
 3. **Action:** Add customer tag `xloxi-request`.
 
 XLOXI receives `customers/update`, verifies consent, reserves **4** in-stock products (configurable), writes pick tags + metafields, adds `xloxi-ready`, removes `xloxi-request`. Never-sent subscribers are not blocked by a future staggered `nextEmailAt` when the request tag is present. After a completed send, early request tags are dropped until the next Mon/Thu slot.

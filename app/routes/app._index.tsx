@@ -86,6 +86,10 @@ export default function DashboardPage() {
             value={stats.totals.activeSubscribers}
           />
           <StatCard
+            label="Due (eligible now)"
+            value={stats.totals.dueSubscribers}
+          />
+          <StatCard
             label="Products selected today"
             value={stats.totals.productsSelectedToday}
           />
@@ -100,8 +104,54 @@ export default function DashboardPage() {
           <StatCard
             label="Flow-acknowledged"
             value={stats.totals.flowAcknowledged}
+            hint="Not confirmed email delivery"
           />
           <StatCard label="Failed batches" value={stats.totals.failedBatches} />
+        </s-grid>
+      </s-section>
+
+      <s-section heading="Schedule run (Mon/Thu 14:00 UTC)">
+        <s-paragraph>
+          Cursor-paginated tagging in pages of 100. Soft hourly/daily caps defer
+          remaining work — they never permanently exclude eligible subscribers.
+          Acknowledgement means Flow wrote processed_batch_id, not delivery
+          proof.
+        </s-paragraph>
+        <s-stack direction="inline" gap="small-200">
+          <s-badge tone="info">
+            {stats.schedule.scheduleDate ?? "No run yet"}
+          </s-badge>
+          <s-badge
+            tone={
+              stats.schedule.status === "COMPLETED"
+                ? "success"
+                : stats.schedule.status === "FAILED"
+                  ? "critical"
+                  : "caution"
+            }
+          >
+            {stats.schedule.status ?? "idle"}
+          </s-badge>
+        </s-stack>
+        <s-grid
+          gridTemplateColumns="repeat(auto-fill, minmax(140px, 1fr))"
+          gap="base"
+        >
+          <StatCard label="Eligible" value={stats.schedule.eligible} />
+          <StatCard label="Queued" value={stats.schedule.queued} />
+          <StatCard label="Processing" value={stats.schedule.processing} />
+          <StatCard
+            label="Acknowledged"
+            value={stats.schedule.acknowledged}
+            hint="Not delivery"
+          />
+          <StatCard label="Failed" value={stats.schedule.failed} />
+          <StatCard label="Deferred" value={stats.schedule.deferred} />
+          <StatCard label="Remaining" value={stats.schedule.remaining} />
+          <StatCard
+            label="Completion"
+            value={`${stats.schedule.completionPct}%`}
+          />
         </s-grid>
       </s-section>
 

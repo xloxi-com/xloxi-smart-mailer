@@ -106,6 +106,15 @@ enum FlowBatchStatus {
   CANCELLED
 }
 
+/// Durable Mon/Thu schedule day run (cursor-paginated tagging, resumable).
+enum ScheduleRunStatus {
+  PENDING
+  RUNNING
+  COMPLETED
+  DEFERRED
+  FAILED
+}
+
 // ---------------------------------------------------------------------------
 // Shopify session storage (required by @shopify/shopify-app-session-storage-prisma)
 // ---------------------------------------------------------------------------
@@ -164,6 +173,7 @@ model Shop {
   webhookEvents      WebhookEvent[]
   syncJobs           SyncJob[]
   auditLogs          AuditLog[]
+  scheduleRuns       ScheduleRun[]
 }
 
 model AutomationSettings {
@@ -207,12 +217,12 @@ model AutomationSettings {
   privacyPolicyUrl   String?
   /// Unsubscribe URL template; may include {{shopDomain}}.
   unsubscribeUrl     String?
-  /// Max marketing emails to enqueue per scheduler run for this shop.
-  maxEmailsPerRun    Int      @default(50)
-  /// Soft hourly cap used by the scheduler (accepted + pending created).
-  maxEmailsPerHour   Int      @default(200)
-  /// Soft daily cap for merchant-facing automation settings.
-  maxEmailsPerDay    Int      @default(500)
+  /// Max xloxi-request tags per scheduler page (Flow Get-customer alignment = 100).
+  maxEmailsPerRun    Int      @default(100)
+  /// Soft hourly tag throttle — defers remainder same day; never permanently excludes.
+  maxEmailsPerHour   Int      @default(500)
+  /// Soft daily tag throttle — defers remainder to next chain/day; never permanently excludes.
+  maxEmailsPerDay    Int      @default(10000)
   /// Days to retain email events / jobs metadata (soft policy).
   dataRetentionDays  Int      @default(365)
   /// Non-secret integration label (shopify_messaging — app does not send email).
@@ -247,6 +257,43 @@ model DurableLock {
   lockedBy    String?
   lockedUntil DateTime? @db.Timestamptz(3)
   updatedAt   DateTime  @updatedAt @db.Timestamptz(3)
+}
+
+/// One Mon/Thu UTC schedule window per shop — cursor pagination across all due subscribers.
+model ScheduleRun {
+  id                   String            @id @default(cuid())
+  shopId               String
+  /// UTC calendar date of the schedule window, e.g. 2026-11-28
+  scheduleDate         String
+  status               ScheduleRunStatus @default(PENDING)
+  /// Keyset cursor: subscriber id of last successfully processed row.
+  cursorSubscriberId   String?
+  /// ISO nextEmailAt of cursor row (null encoded as empty) for stable keyset order.
+  cursorNextEmailAt    String?
+  pageSize             Int               @default(100)
+  eligibleTotal        Int               @default(0)
+  /// Subscribers tagged with xloxi-request in this run.
+  queued               Int               @default(0)
+  /// READY/PENDING selection batches (in flight).
+  processing           Int               @default(0)
+  /// Flow-acknowledged batches for this schedule date (not delivery proof).
+  acknowledged         Int               @default(0)
+  failed               Int               @default(0)
+  /// Due subscribers not yet tagged (remaining work).
+  deferred             Int               @default(0)
+  attemptCount         Int               @default(0)
+  lastError            String?
+  nextAttemptAt        DateTime?         @db.Timestamptz(3)
+  startedAt            DateTime?         @db.Timestamptz(3)
+  completedAt          DateTime?         @db.Timestamptz(3)
+  createdAt            DateTime          @default(now()) @db.Timestamptz(3)
+  updatedAt            DateTime          @updatedAt @db.Timestamptz(3)
+
+  shop Shop @relation(fields: [shopId], references: [id], onDelete: Cascade)
+
+  @@unique([shopId, scheduleDate])
+  @@index([shopId, status, nextAttemptAt])
+  @@index([status, nextAttemptAt])
 }
 
 // ---------------------------------------------------------------------------

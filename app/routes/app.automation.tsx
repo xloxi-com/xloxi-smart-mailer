@@ -132,7 +132,7 @@ export default function AutomationPage() {
               defaultChecked={form.autoResetCycle}
             />
             <s-number-field
-              label="Max Flow tags per app-scheduler run"
+              label="Page size (tags per cursor page, max 100)"
               name="maxEmailsPerRun"
               min={1}
               max={100}
@@ -140,7 +140,7 @@ export default function AutomationPage() {
               defaultValue={String(Math.min(100, form.maxEmailsPerRun))}
             />
             <s-number-field
-              label="Soft hourly tag cap"
+              label="Soft hourly tag throttle (defers remainder)"
               name="maxEmailsPerHour"
               min={1}
               max={5000}
@@ -148,13 +148,18 @@ export default function AutomationPage() {
               defaultValue={String(form.maxEmailsPerHour)}
             />
             <s-number-field
-              label="Soft daily tag cap"
+              label="Soft daily tag throttle (defers remainder, never excludes)"
               name="maxEmailsPerDay"
               min={1}
-              max={10000}
+              max={100000}
               required
               defaultValue={String(form.maxEmailsPerDay)}
             />
+            <s-paragraph>
+              Scheduler starts Mon/Thu 14:00 UTC, pages all due subscribers in
+              batches of ≤100, and self-chains until complete or soft-throttled.
+              There is no fixed app-level subscriber ceiling.
+            </s-paragraph>
             <s-checkbox
               name="confirmSave"
               value="yes"
