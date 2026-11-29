@@ -14,12 +14,16 @@
  *   when enough alternatives exist.
  */
 import type { Prisma } from "@prisma/client";
-import { Prisma as PrismaSql } from "../lib/prisma.server";
+import {
+  Prisma as PrismaSql,
+  type PrismaClient,
+} from "../lib/prisma.server";
 import { getPreviousAcceptedEmailProductIds } from "./product-history.server";
 
 export const DEFAULT_BATCH_SIZE = 4;
 
-type Tx = Prisma.TransactionClient;
+/** Interactive tx client or the root PrismaClient (read-only callers). */
+type Tx = Prisma.TransactionClient | PrismaClient;
 
 export type SelectedProduct = {
   id: string;

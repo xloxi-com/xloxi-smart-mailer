@@ -216,15 +216,15 @@ export async function previewRandomSelection(options: {
     options.subscriberId,
   );
 
-  return prisma.$transaction(async (tx) => {
-    const selection = await planCycleSelection(tx, {
-      shopId: options.shopId,
-      subscriberId: subscriber.id,
-      currentCycleNumber: subscriber.currentCycleNumber,
-      batchSize: options.batchSize ?? DEFAULT_BATCH_SIZE,
-      inStockOnly: options.inStockOnly !== false,
-    });
-    return selection;
+  // Preview is read-only. Do NOT use interactive $transaction here —
+  // Workers + Hyperdrive (and Supabase transaction-mode poolers) hang those
+  // sessions with a single-connection pg Pool (see product-sync.server.ts).
+  return planCycleSelection(prisma, {
+    shopId: options.shopId,
+    subscriberId: subscriber.id,
+    currentCycleNumber: subscriber.currentCycleNumber,
+    batchSize: options.batchSize ?? DEFAULT_BATCH_SIZE,
+    inStockOnly: options.inStockOnly !== false,
   });
 }
 

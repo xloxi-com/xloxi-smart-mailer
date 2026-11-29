@@ -131,9 +131,10 @@ npx tsx scripts/shop-settings-check.mts
 
 ## Workers Builds (Git → Cloudflare)
 
-Dashboard path: Workers → `xloxi-smart-mailer` → Settings → Build
+**Must use production account** `a6b4c2aee2d5d9a43154d2e2b2930a09` (`nirojannirojan68@gmail.com`).  
+Do **not** connect Git under Lumix514 (`f384ce5d…`) — that is a shadow Worker (`*.lumix514.workers.dev`) and deploy fails with `account_id` mismatch.
 
-After `cloudflare-migration` is merged into `main`, use these settings so every push to `main` auto-deploys:
+Dashboard path: Workers → `xloxi-smart-mailer` → Settings → Builds
 
 | Setting | Required value |
 | --- | --- |
@@ -148,7 +149,7 @@ After `cloudflare-migration` is merged into `main`, use these settings so every 
 
 **Why deploy `--config`:** Vite writes `build/server/wrangler.json`. Bare `npx wrangler deploy` fails in Workers Builds when user-config and `.wrangler/deploy/config.json` resolve under different base paths.
 
-**Root cause of Build #1536d5f4:** Builds targeted stale `main` (pre-`wrangler.jsonc` Vercel app) and used bare `npx wrangler deploy`.
+**Fallback auto-deploy:** GitHub Action `.github/workflows/deploy-cloudflare.yml` on `main` (secret `CLOUDFLARE_API_TOKEN`).
 
 Local / CLI (Free Plan) — must be logged in as **`nirojannirojan68@gmail.com`** (account `a6b4c2aee2d5d9a43154d2e2b2930a09`):
 

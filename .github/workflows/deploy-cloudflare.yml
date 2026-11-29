@@ -1,0 +1,84 @@
+# Deploy XLOXI Smart Mailer to Cloudflare Workers on every push to main.
+# Requires repo secret CLOUDFLARE_API_TOKEN (user token: Workers Scripts Edit on account a6b4c2…).
+# Runtime secrets are preserved by wrangler deploy; vars keep EMAIL_SENDING_ENABLED=false.
+name: Deploy Cloudflare
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-cloudflare-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: "22.15.0"
+  SHOPIFY_APP_SKIP_ENV_VALIDATION: "1"
+  EMAIL_SENDING_ENABLED: "false"
+  EMAIL_PROVIDER: "dry_run"
+  EMAIL_PROVIDER_APPROVED: "false"
+  CLOUDFLARE_ACCOUNT_ID: "a6b4c2aee2d5d9a43154d2e2b2930a09"
+
+jobs:
+  deploy:
+    name: Build · Deploy Workers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Require Cloudflare API token
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          if [ -z "${CLOUDFLARE_API_TOKEN}" ]; then
+            echo "::error::Add repo secret CLOUDFLARE_API_TOKEN (Workers Scripts Edit on account a6b4c2aee2d5d9a43154d2e2b2930a09)."
+            exit 1
+          fi
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install
+        run: npm ci
+        env:
+          NODE_ENV: development
+
+      - name: Prisma generate
+        run: npx prisma generate
+        env:
+          DATABASE_URL: postgresql://prisma:prisma@127.0.0.1:5432/prisma?schema=public
+          DIRECT_URL: postgresql://prisma:prisma@127.0.0.1:5432/prisma?schema=public
+
+      - name: Production build
+        run: npm run build
+        env:
+          CF_BUILD: "1"
+          DATABASE_URL: postgresql://prisma:prisma@127.0.0.1:5432/prisma?schema=public
+          DIRECT_URL: postgresql://prisma:prisma@127.0.0.1:5432/prisma?schema=public
+          SHOPIFY_API_KEY: ci-placeholder-key
+          SHOPIFY_API_SECRET: ci-placeholder-secret
+          SHOPIFY_APP_URL: https://xloxi-smart-mailer.nirojannirojan68.workers.dev
+          SHOPIFY_APP_SKIP_ENV_VALIDATION: "1"
+
+      - name: Deploy Worker
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ env.CLOUDFLARE_ACCOUNT_ID }}
+          command: deploy --config ./build/server/wrangler.json
+
+      - name: Verify production health
+        run: |
+          set -euo pipefail
+          body="$(curl -fsS https://xloxi-smart-mailer.nirojannirojan68.workers.dev/health)"
+          echo "$body"
+          echo "$body" | grep -q '"status":"ok"'
+          echo "$body" | grep -q '"schedulerEnabled":true'
+          echo "$body" | grep -q '"emailSendingEnabled":false'
+          curl -fsS https://xloxi-smart-mailer.nirojannirojan68.workers.dev/health/ready | grep -q '"status":"ready"'
