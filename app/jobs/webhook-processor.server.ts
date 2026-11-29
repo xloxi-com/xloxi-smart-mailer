@@ -3,8 +3,8 @@
  * Heavy Shopify GraphQL work happens here, not in the HTTP ingress path.
  */
 import type { Prisma, WebhookEvent } from "@prisma/client";
-import { waitUntil } from "@vercel/functions";
 import prisma from "../db.server";
+import { scheduleBackground } from "../lib/execution-context.server";
 import { logger } from "../lib/logging.server";
 import { getOfflineAdmin } from "../shopify/offline-admin.server";
 import {
@@ -427,7 +427,7 @@ export async function processDueWebhookEvents(options?: {
 
 /**
  * Continue processing after the webhook HTTP 200.
- * On Vercel, plain `void` work is frozen when the isolate returns — use waitUntil.
+ * On Cloudflare Workers, plain `void` work may be frozen — use ctx.waitUntil.
  * Also used when Shopify retries a delivery while the prior event is still PENDING.
  */
 export function scheduleWebhookProcessing(eventId: string): void {
@@ -447,5 +447,5 @@ export function scheduleWebhookProcessing(eventId: string): void {
     });
 
   // Registers continuation before the webhook response finishes leaving the isolate.
-  waitUntil(work);
+  scheduleBackground(work);
 }

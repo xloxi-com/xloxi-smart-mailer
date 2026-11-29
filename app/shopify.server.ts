@@ -5,49 +5,88 @@ import {
   shopifyApp,
 } from "@shopify/shopify-app-react-router/server";
 import { PrismaSessionStorage } from "@shopify/shopify-app-session-storage-prisma";
-import prisma from "./db.server";
+import { getPrismaClient } from "./db.server";
 import { assertEnvReady, getShopifyAppEnv } from "./lib/env.server";
 
-const env =
-  process.env.NODE_ENV === "production" &&
-  process.env.SHOPIFY_APP_SKIP_ENV_VALIDATION !== "1"
-    ? assertEnvReady()
-    : getShopifyAppEnv();
+type ShopifyApp = ReturnType<typeof shopifyApp>;
+
+let shopifySingleton: ShopifyApp | null = null;
 
 /**
- * Custom distribution (Partner Dashboard) maps to AppDistribution.SingleMerchant.
- * Preserves OAuth + App Bridge session-token auth for embedded Admin.
- * Do not use AppDistribution.ShopifyAdmin — that path cannot be embedded.
- *
- * Offline access tokens are the default (useOnlineTokens unset) and are required
- * for scheduled background jobs via unauthenticated.admin(shop).
- * expiringOfflineAccessTokens enables refresh-token rotation.
- *
- * @see https://shopify.dev/docs/api/shopify-app-react-router/latest/entrypoints/shopifyapp
- * @see https://shopify.dev/docs/apps/launch/distribution/select-distribution-method
+ * Lazy init — Cloudflare Workers evaluate the module graph at isolate start
+ * before `applyWorkerEnv` copies secrets from bindings onto process.env.
+ * First request / job after env apply constructs the Shopify app.
  */
-const shopify = shopifyApp({
-  apiKey: env.SHOPIFY_API_KEY,
-  apiSecretKey: env.SHOPIFY_API_SECRET,
-  apiVersion: ApiVersion.October26,
-  scopes: env.SCOPES.split(",").map((s) => s.trim()).filter(Boolean),
-  appUrl: env.SHOPIFY_APP_URL,
-  authPathPrefix: "/auth",
-  sessionStorage: new PrismaSessionStorage(prisma),
-  distribution: AppDistribution.SingleMerchant,
-  future: {
-    expiringOfflineAccessTokens: true,
+function getShopify(): ShopifyApp {
+  if (shopifySingleton) return shopifySingleton;
+
+  const env =
+    process.env.NODE_ENV === "production" &&
+    process.env.SHOPIFY_APP_SKIP_ENV_VALIDATION !== "1"
+      ? assertEnvReady()
+      : getShopifyAppEnv();
+
+  /**
+   * Custom distribution (Partner Dashboard) maps to AppDistribution.SingleMerchant.
+   * Offline tokens required for scheduled jobs via unauthenticated.admin(shop).
+   */
+  shopifySingleton = shopifyApp({
+    apiKey: env.SHOPIFY_API_KEY,
+    apiSecretKey: env.SHOPIFY_API_SECRET,
+    apiVersion: ApiVersion.October26,
+    scopes: env.SCOPES.split(",").map((s) => s.trim()).filter(Boolean),
+    appUrl: env.SHOPIFY_APP_URL,
+    authPathPrefix: "/auth",
+    // Real PrismaClient (not Proxy) — required by session storage + tagged queries.
+    sessionStorage: new PrismaSessionStorage(getPrismaClient()),
+    distribution: AppDistribution.SingleMerchant,
+    future: {
+      expiringOfflineAccessTokens: true,
+    },
+    ...(env.SHOP_CUSTOM_DOMAIN
+      ? { customShopDomains: [env.SHOP_CUSTOM_DOMAIN] }
+      : {}),
+  });
+
+  return shopifySingleton;
+}
+
+const shopify = new Proxy({} as ShopifyApp, {
+  get(_target, prop, receiver) {
+    const instance = getShopify();
+    const value = Reflect.get(instance, prop, receiver);
+    return typeof value === "function" ? value.bind(instance) : value;
   },
-  ...(env.SHOP_CUSTOM_DOMAIN
-    ? { customShopDomains: [env.SHOP_CUSTOM_DOMAIN] }
-    : {}),
 });
 
 export default shopify;
 export const apiVersion = ApiVersion.October26;
-export const addDocumentResponseHeaders = shopify.addDocumentResponseHeaders;
-export const authenticate = shopify.authenticate;
-export const unauthenticated = shopify.unauthenticated;
-export const login = shopify.login;
-export const registerWebhooks = shopify.registerWebhooks;
-export const sessionStorage = shopify.sessionStorage;
+export const addDocumentResponseHeaders = ((...args: Parameters<ShopifyApp["addDocumentResponseHeaders"]>) =>
+  getShopify().addDocumentResponseHeaders(...args)) as ShopifyApp["addDocumentResponseHeaders"];
+export const authenticate = new Proxy({} as ShopifyApp["authenticate"], {
+  get(_t, prop, receiver) {
+    const auth = getShopify().authenticate;
+    const value = Reflect.get(auth, prop, receiver);
+    return typeof value === "function" ? value.bind(auth) : value;
+  },
+});
+export const unauthenticated = new Proxy({} as ShopifyApp["unauthenticated"], {
+  get(_t, prop, receiver) {
+    const unauth = getShopify().unauthenticated;
+    const value = Reflect.get(unauth, prop, receiver);
+    return typeof value === "function" ? value.bind(unauth) : value;
+  },
+});
+export const login = ((...args: Parameters<ShopifyApp["login"]>) =>
+  getShopify().login(...args)) as ShopifyApp["login"];
+export const registerWebhooks = ((...args: Parameters<ShopifyApp["registerWebhooks"]>) =>
+  getShopify().registerWebhooks(...args)) as ShopifyApp["registerWebhooks"];
+export const sessionStorage = new Proxy({} as ShopifyApp["sessionStorage"], {
+  get(_t, prop, receiver) {
+    const storage = getShopify().sessionStorage;
+    const value = Reflect.get(storage as object, prop, receiver);
+    return typeof value === "function"
+      ? (value as (...a: unknown[]) => unknown).bind(storage)
+      : value;
+  },
+});

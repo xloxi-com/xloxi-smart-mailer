@@ -15,7 +15,15 @@
     "module": "ESNext",
     "moduleResolution": "Bundler",
     "target": "ES2022",
-    "types": ["@react-router/node", "vite/client", "@shopify/polaris-types"],
-    "rootDirs": [".", "./.react-router/types"]
+    "types": [
+      "@react-router/node",
+      "vite/client",
+      "@shopify/polaris-types",
+      "@cloudflare/workers-types"
+    ],
+    "rootDirs": [".", "./.react-router/types"],
+    "paths": {
+      "@prisma/client": ["./app/generated/prisma"]
+    }
   }
 }

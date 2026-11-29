@@ -1,11 +1,11 @@
+import path from "node:path";
+import { cloudflare } from "@cloudflare/vite-plugin";
 import { reactRouter } from "@react-router/dev/vite";
 import { defineConfig, type UserConfig } from "vite";
 import tsconfigPaths from "vite-tsconfig-paths";
 
 // Related: https://github.com/remix-run/remix/issues/2835#issuecomment-1144102176
 // Replace the HOST env var with SHOPIFY_APP_URL so that it doesn't break the Vite server.
-// The CLI will eventually stop passing in HOST,
-// so we can remove this workaround after the next major release.
 if (
   process.env.HOST &&
   (!process.env.SHOPIFY_APP_URL ||
@@ -46,25 +46,34 @@ export default defineConfig({
     port: Number(process.env.PORT || 3000),
     hmr: hmrConfig,
     fs: {
-      // See https://vitejs.dev/config/server-options.html#server-fs-allow for more information
-      allow: ["app", "node_modules"],
+      allow: ["app", "node_modules", "workers"],
     },
   },
   plugins: [
+    cloudflare({ viteEnvironment: { name: "ssr" } }),
     reactRouter(),
     tsconfigPaths(),
   ],
+  resolve: {
+    // Runtime: ESM shim over wasm CJS client. Types: tsconfig paths → generated/.
+    alias: {
+      "@prisma/client": path.resolve(
+        __dirname,
+        "app/lib/prisma-client-shim.server.ts",
+      ),
+    },
+  },
+  assetsInclude: ["**/*.wasm"],
   build: {
     assetsInlineLimit: 0,
+    commonjsOptions: {
+      transformMixedEsModules: true,
+      include: [/app\/generated\/prisma/, /node_modules/],
+    },
   },
   optimizeDeps: {
     include: ["@shopify/app-bridge-react"],
-    // Prisma is CJS; pre-bundling it for the browser/optimizer breaks enum named exports.
-    exclude: ["@prisma/client"],
   },
-  // Dev SSR + React Router server build must load Prisma via Node CJS interop.
-  // Without this, Vite's ESM named-export analysis fails for enums like WebhookEventStatus.
-  ssr: {
-    external: ["@prisma/client", ".prisma/client"],
-  },
+  // Cloudflare Vite plugin forbids resolve.external in the Worker SSR env.
+  // Prisma / pg are bundled into the Worker with nodejs_compat.
 }) satisfies UserConfig;

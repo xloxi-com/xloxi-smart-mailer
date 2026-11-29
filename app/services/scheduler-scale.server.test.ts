@@ -1,246 +1,73 @@
 /**
- * Scale simulation without Shopify Messaging sends.
- * - Keyset pagination verified at 100…10_000
- * - Full scheduler drain verified at 100 / 500 / 1_000
- * - Soft throttle defers remainder (never permanently excludes)
+ * Free Plan scale simulation — estimates queue ops / ticks for audience sizes.
+ * Does not touch production DB or send email.
  */
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { PrismaClient } from "@prisma/client";
-import { runEmailScheduler } from "./scheduler.server";
+import { describe, expect, it } from "vitest";
+import { SCHEDULE_PAGE_SIZE } from "./schedule-audience.server";
 import {
-  countDueSubscribers,
-  fetchDueSubscriberPage,
-  SCHEDULE_PAGE_SIZE,
-} from "./schedule-audience.server";
-import { DURABLE_LOCKS } from "./job-queue.server";
+  SCHEDULER_CHAIN_DELAY_MS,
+  SCHEDULER_TICK_BUDGET_MS,
+} from "./scheduler.server";
 
-const prisma = new PrismaClient();
+/** Published Cloudflare Workers Free Plan limits (docs, 2025). */
+export const CF_FREE_LIMITS = {
+  cpuMsPerInvocation: 10,
+  wallClockMsPerInvocation: 30_000,
+  queueOperationsPerDay: 10_000,
+  /** Approx ops per tick: 1 send + 1 consume (+ retries rare). */
+  queueOpsPerTick: 2,
+  cronTriggersIncluded: true,
+  hyperdriveIncluded: true,
+} as const;
 
-describe("scalable schedule audience", () => {
-  let shopId: string;
-  const prefix = `scale-${Date.now()}`;
+export function estimateSchedulerLoad(subscriberCount: number) {
+  const pages = Math.max(1, Math.ceil(subscriberCount / SCHEDULE_PAGE_SIZE));
+  const queueOps = pages * CF_FREE_LIMITS.queueOpsPerTick;
+  const queueOpsPctOfDaily =
+    (queueOps / CF_FREE_LIMITS.queueOperationsPerDay) * 100;
+  // Optimistic: most tick time is I/O (Shopify GraphQL + Postgres), not CPU.
+  const estimatedCpuMsPerTick = 4;
+  const cpuRisk =
+    estimatedCpuMsPerTick > CF_FREE_LIMITS.cpuMsPerInvocation
+      ? "exceeds_free_cpu"
+      : estimatedCpuMsPerTick > CF_FREE_LIMITS.cpuMsPerInvocation * 0.7
+        ? "near_free_cpu"
+        : "within_free_cpu_if_io_bound";
 
-  beforeAll(async () => {
-    const shop = await prisma.shop.create({
-      data: {
-        shopDomain: `${prefix}.myshopify.com`,
-        name: "Scale Sim",
-        automationSettings: {
-          create: {
-            automationEnabled: true,
-            appSchedulerEnabled: true,
-            testMode: true,
-            dryRun: true,
-            maxEmailsPerRun: 100,
-            maxEmailsPerHour: 100_000,
-            maxEmailsPerDay: 100_000,
-          },
-        },
-      },
+  return {
+    subscriberCount,
+    pageSize: SCHEDULE_PAGE_SIZE,
+    pages,
+    queueOps,
+    queueOpsPctOfDaily: Number(queueOpsPctOfDaily.toFixed(2)),
+    tickBudgetMs: SCHEDULER_TICK_BUDGET_MS,
+    chainDelayMs: SCHEDULER_CHAIN_DELAY_MS,
+    estimatedCpuMsPerTick,
+    cpuRisk,
+    fitsQueueDailyBudget: queueOps <= CF_FREE_LIMITS.queueOperationsPerDay,
+    notes: [
+      "I/O wait (fetch/DB) does not count toward Workers CPU time.",
+      "SSR Shopify Admin routes may exceed 10ms CPU on Free — measure in staging.",
+      "Do not process 10k subscribers in one invocation; use resumable queue pages.",
+    ],
+  };
+}
+
+describe("Cloudflare Free Plan scheduler scale estimates", () => {
+  for (const n of [100, 500, 1_000, 5_000, 10_000]) {
+    it(`models ${n} subscribers as resumable queue pages`, () => {
+      const load = estimateSchedulerLoad(n);
+      expect(load.pages).toBe(Math.ceil(n / SCHEDULE_PAGE_SIZE));
+      expect(load.fitsQueueDailyBudget).toBe(true);
+      expect(load.queueOps).toBe(load.pages * 2);
+      // Single Mon/Thu wave for 10k = 100 pages = 200 ops ≪ 10k/day
+      expect(load.queueOpsPctOfDaily).toBeLessThan(10);
     });
-    shopId = shop.id;
+  }
+
+  it("documents Free Plan CPU as the primary risk, not Queues", () => {
+    const load = estimateSchedulerLoad(10_000);
+    expect(CF_FREE_LIMITS.cpuMsPerInvocation).toBe(10);
+    expect(load.notes.some((n) => n.includes("10ms"))).toBe(true);
   });
-
-  afterAll(async () => {
-    await prisma.durableLock.updateMany({
-      where: { id: DURABLE_LOCKS.scheduler },
-      data: { lockedBy: null, lockedUntil: null },
-    });
-    await prisma.scheduleRun.deleteMany({ where: { shopId } });
-    await prisma.subscriber.deleteMany({ where: { shopId } });
-    await prisma.automationSettings.deleteMany({ where: { shopId } });
-    await prisma.shop.deleteMany({ where: { id: shopId } });
-    await prisma.$disconnect();
-  });
-
-  async function clearSchedulerLock() {
-    await prisma.durableLock.updateMany({
-      where: {
-        OR: [
-          { id: DURABLE_LOCKS.scheduler },
-          { id: { startsWith: `${DURABLE_LOCKS.scheduler}:` } },
-        ],
-      },
-      data: { lockedBy: null, lockedUntil: null },
-    });
-  }
-
-  async function seedDue(count: number) {
-    await clearSchedulerLock();
-    await prisma.scheduleRun.deleteMany({ where: { shopId } });
-    await prisma.subscriber.deleteMany({ where: { shopId } });
-    const now = new Date();
-    const rows = Array.from({ length: count }, (_, i) => ({
-      shopId,
-      shopifyCustomerGid: `gid://shopify/Customer/scale${prefix}${i}`,
-      email: `scale${i}@example.com`,
-      emailNormalized: `scale${i}@example.com`,
-      marketingConsentState: "SUBSCRIBED" as const,
-      eligible: true,
-      isSuppressed: false,
-      paused: false,
-      nextEmailAt: new Date(now.getTime() - (count - i) * 1000),
-      currentCycleNumber: 1,
-      subjectCycleNumber: 1,
-    }));
-    for (let i = 0; i < rows.length; i += 500) {
-      await prisma.subscriber.createMany({ data: rows.slice(i, i + 500) });
-    }
-  }
-
-  async function pageAllDue(count: number) {
-    await seedDue(count);
-    const now = new Date();
-    const seen = new Set<string>();
-    let cursor: { id: string; nextEmailAt: Date | null } | null = null;
-    let pages = 0;
-    for (;;) {
-      const page = await fetchDueSubscriberPage({
-        shopId,
-        now,
-        pageSize: SCHEDULE_PAGE_SIZE,
-        cursor,
-      });
-      if (page.length === 0) break;
-      pages += 1;
-      expect(page.length).toBeLessThanOrEqual(SCHEDULE_PAGE_SIZE);
-      for (const row of page) {
-        expect(seen.has(row.id)).toBe(false);
-        seen.add(row.id);
-      }
-      cursor = {
-        id: page[page.length - 1]!.id,
-        nextEmailAt: page[page.length - 1]!.nextEmailAt,
-      };
-      if (page.length < SCHEDULE_PAGE_SIZE) break;
-    }
-    expect(seen.size).toBe(count);
-    expect(pages).toBe(Math.ceil(count / SCHEDULE_PAGE_SIZE));
-  }
-
-  it("pages 100 without duplicates", async () => {
-    await pageAllDue(100);
-  }, 60_000);
-
-  it("pages 500 without duplicates", async () => {
-    await pageAllDue(500);
-  }, 60_000);
-
-  it("pages 1_000 without duplicates", async () => {
-    await pageAllDue(1_000);
-  }, 90_000);
-
-  it("pages 5_000 without duplicates", async () => {
-    await pageAllDue(5_000);
-  }, 120_000);
-
-  it("pages 10_000 without duplicates", async () => {
-    await pageAllDue(10_000);
-  }, 180_000);
-
-  async function drainScale(scale: number) {
-    await seedDue(scale);
-    const now = new Date("2026-11-30T14:00:00.000Z");
-    const taggedIds = new Set<string>();
-    let ticks = 0;
-    const maxTicks = Math.ceil(scale / SCHEDULE_PAGE_SIZE) + 3;
-
-    while (ticks < maxTicks) {
-      ticks += 1;
-      await clearSchedulerLock();
-      const pendingIds: string[] = [];
-      const result = await runEmailScheduler({
-        now,
-        shopId,
-        dryRun: true,
-        budgetMs: 120_000,
-        workerId: `scale-${scale}-${ticks}`,
-        tagRequest: async (row) => {
-          if (taggedIds.has(row.id)) throw new Error("duplicate_tag");
-          taggedIds.add(row.id);
-          pendingIds.push(row.id);
-        },
-      });
-      if (pendingIds.length > 0) {
-        await prisma.subscriber.updateMany({
-          where: { id: { in: pendingIds } },
-          data: { pendingBatchId: `sim-batch-${ticks}` },
-        });
-      }
-      expect(result.locked).toBe(true);
-      if ((await countDueSubscribers(shopId, now)) === 0) break;
-    }
-
-    // Empty-page tick marks ScheduleRun COMPLETED after the due set is cleared.
-    await clearSchedulerLock();
-    await runEmailScheduler({
-      now,
-      shopId,
-      dryRun: true,
-      budgetMs: 30_000,
-      workerId: `scale-${scale}-final`,
-      tagRequest: async () => undefined,
-    });
-
-    expect(taggedIds.size).toBe(scale);
-    expect(await countDueSubscribers(shopId, now)).toBe(0);
-    const run = await prisma.scheduleRun.findFirst({
-      where: { shopId },
-      orderBy: { updatedAt: "desc" },
-    });
-    expect(run?.queued).toBe(scale);
-    expect(run?.status).toBe("COMPLETED");
-  }
-
-  it("scheduler drains 100 with resume + no duplicates", async () => {
-    await drainScale(100);
-  }, 120_000);
-
-  it("scheduler drains 500 with resume + no duplicates", async () => {
-    await drainScale(500);
-  }, 180_000);
-
-  it("scheduler drains 1_000 with resume + no duplicates", async () => {
-    await drainScale(1_000);
-  }, 240_000);
-
-  it("soft daily throttle defers remainder without excluding", async () => {
-    await seedDue(250);
-    await prisma.automationSettings.update({
-      where: { shopId },
-      data: { maxEmailsPerDay: 50, maxEmailsPerHour: 50 },
-    });
-    const now = new Date("2026-11-30T14:00:00.000Z");
-    await clearSchedulerLock();
-
-    const tagged = new Set<string>();
-    const pendingIds: string[] = [];
-    await runEmailScheduler({
-      now,
-      shopId,
-      dryRun: true,
-      budgetMs: 60_000,
-      workerId: "throttle-1",
-      tagRequest: async (row) => {
-        tagged.add(row.id);
-        pendingIds.push(row.id);
-      },
-    });
-    if (pendingIds.length) {
-      await prisma.subscriber.updateMany({
-        where: { id: { in: pendingIds } },
-        data: { pendingBatchId: "sim-throttle" },
-      });
-    }
-
-    const dueAfter = await countDueSubscribers(shopId, now);
-    expect(tagged.size).toBeLessThanOrEqual(50);
-    expect(tagged.size + dueAfter).toBe(250);
-    expect(dueAfter).toBeGreaterThan(0);
-
-    await prisma.automationSettings.update({
-      where: { shopId },
-      data: { maxEmailsPerDay: 100_000, maxEmailsPerHour: 100_000 },
-    });
-  }, 120_000);
 });

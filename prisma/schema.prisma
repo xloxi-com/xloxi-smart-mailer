@@ -3,7 +3,11 @@
 // https://pris.ly/d/prisma-schema
 
 generator client {
-  provider = "prisma-client-js"
+  provider   = "prisma-client-js"
+  // Emit into the app tree so Cloudflare Vite bundles Prisma (not external .prisma).
+  output     = "../app/generated/prisma"
+  // Workers-compatible query engine (used with @prisma/adapter-pg + Hyperdrive).
+  engineType = "wasm"
 }
 
 datasource db {

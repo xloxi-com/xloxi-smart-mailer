@@ -4,7 +4,7 @@ name: CI
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, cloudflare-migration]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -54,6 +54,9 @@ jobs:
           DATABASE_URL: postgresql://prisma:prisma@127.0.0.1:5432/prisma?schema=public
           DIRECT_URL: postgresql://prisma:prisma@127.0.0.1:5432/prisma?schema=public
 
+      - name: Wrangler types
+        run: npx wrangler types
+
       - name: Lint
         run: npm run lint
 
@@ -74,6 +77,7 @@ jobs:
           SHOPIFY_API_KEY: ci-placeholder-key
           SHOPIFY_API_SECRET: ci-placeholder-secret
           SHOPIFY_APP_URL: https://example.com
+          SHOPIFY_APP_SKIP_ENV_VALIDATION: "1"
 
   test:
     name: Automated tests
@@ -103,6 +107,7 @@ jobs:
           app/templates
           app/domain
           app/shopify
+          app/services/scheduler-scale.server.test.ts
           --reporter=default
         env:
           UNSUBSCRIBE_SIGNING_SECRET: ci-unsub-secret

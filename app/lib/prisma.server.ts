@@ -1,16 +1,24 @@
 /**
- * Vite SSR–safe Prisma runtime exports.
- *
- * `@prisma/client` is CommonJS. Vite's SSR module runner fails named ESM imports
- * (`import { WebhookEventStatus } from '@prisma/client'`) via analyzeImportedModDifference.
- * Loading through `createRequire` avoids that analysis; we re-export real ESM bindings
- * with matching type aliases so enum names work as both values and types.
+ * Prisma runtime exports for Vite SSR + Cloudflare Workers.
+ * Re-exports the ESM shim over the generated wasm client.
  *
  * For the `Prisma` namespace types (`Prisma.EmailJobWhereInput`, etc.), also:
  *   import type { Prisma } from "@prisma/client";
- * alongside the value import from this module when needed.
  */
-import { createRequire } from "node:module";
+import {
+  Prisma as PrismaValue,
+  PrismaClient as PrismaClientValue,
+  WebhookEventStatus as WebhookEventStatusValue,
+  EmailJobStatus as EmailJobStatusValue,
+  EmailEventType as EmailEventTypeValue,
+  MarketingConsentState as MarketingConsentStateValue,
+  SuppressionReason as SuppressionReasonValue,
+  SyncJobStatus as SyncJobStatusValue,
+  SyncJobType as SyncJobTypeValue,
+  AuditAction as AuditActionValue,
+  FlowBatchStatus as FlowBatchStatusValue,
+  ScheduleRunStatus as ScheduleRunStatusValue,
+} from "./prisma-client-shim.server";
 import type {
   AuditAction as AuditActionType,
   EmailEventType as EmailEventTypeType,
@@ -23,71 +31,50 @@ import type {
   SyncJobStatus as SyncJobStatusType,
   SyncJobType as SyncJobTypeType,
   WebhookEventStatus as WebhookEventStatusType,
-} from "@prisma/client";
+} from "../generated/prisma";
 
-const require = createRequire(import.meta.url);
-
-/** Drop stale CJS entries after `prisma generate` so Vite SSR picks up new DMMF. */
-function loadPrismaPackage(): typeof import("@prisma/client") {
-  if (process.env.NODE_ENV !== "production") {
-    for (const key of Object.keys(require.cache)) {
-      if (
-        key.includes(`${"@prisma"}${"/"}client`) ||
-        key.includes(".prisma\\client") ||
-        key.includes(".prisma/client")
-      ) {
-        delete require.cache[key];
-      }
-    }
-  }
-  return require("@prisma/client") as typeof import("@prisma/client");
-}
-
-const prismaPackage = loadPrismaPackage();
-
-const PrismaClient = prismaPackage.PrismaClient;
+const PrismaClient = PrismaClientValue;
 type PrismaClient = PrismaClientType;
 export { PrismaClient };
 
-/** Runtime Prisma helpers (DbNull, validator, etc.). Import type namespace from `@prisma/client`. */
-export const Prisma = prismaPackage.Prisma;
+export const Prisma = PrismaValue;
 
-const WebhookEventStatus = prismaPackage.WebhookEventStatus;
+const WebhookEventStatus = WebhookEventStatusValue;
 type WebhookEventStatus = WebhookEventStatusType;
 export { WebhookEventStatus };
 
-const EmailJobStatus = prismaPackage.EmailJobStatus;
+const EmailJobStatus = EmailJobStatusValue;
 type EmailJobStatus = EmailJobStatusType;
 export { EmailJobStatus };
 
-const EmailEventType = prismaPackage.EmailEventType;
+const EmailEventType = EmailEventTypeValue;
 type EmailEventType = EmailEventTypeType;
 export { EmailEventType };
 
-const MarketingConsentState = prismaPackage.MarketingConsentState;
+const MarketingConsentState = MarketingConsentStateValue;
 type MarketingConsentState = MarketingConsentStateType;
 export { MarketingConsentState };
 
-const SuppressionReason = prismaPackage.SuppressionReason;
+const SuppressionReason = SuppressionReasonValue;
 type SuppressionReason = SuppressionReasonType;
 export { SuppressionReason };
 
-const SyncJobStatus = prismaPackage.SyncJobStatus;
+const SyncJobStatus = SyncJobStatusValue;
 type SyncJobStatus = SyncJobStatusType;
 export { SyncJobStatus };
 
-const SyncJobType = prismaPackage.SyncJobType;
+const SyncJobType = SyncJobTypeValue;
 type SyncJobType = SyncJobTypeType;
 export { SyncJobType };
 
-const AuditAction = prismaPackage.AuditAction;
+const AuditAction = AuditActionValue;
 type AuditAction = AuditActionType;
 export { AuditAction };
 
-const FlowBatchStatus = prismaPackage.FlowBatchStatus;
+const FlowBatchStatus = FlowBatchStatusValue;
 type FlowBatchStatus = FlowBatchStatusType;
 export { FlowBatchStatus };
 
-const ScheduleRunStatus = prismaPackage.ScheduleRunStatus;
+const ScheduleRunStatus = ScheduleRunStatusValue;
 type ScheduleRunStatus = ScheduleRunStatusType;
 export { ScheduleRunStatus };

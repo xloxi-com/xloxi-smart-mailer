@@ -1,15 +1,15 @@
 /**
- * Scalable Mon/Thu app scheduler (Vercel Hobby–compatible).
+ * Scalable Mon/Thu app scheduler (Cloudflare Workers Free + Queues).
  *
  * - Tags due subscribers with xloxi-request in pages of 100 (Flow-aligned).
  * - Persists ScheduleRun cursor; resumes until the due audience is exhausted.
  * - Soft hourly/daily caps DEFER work — they never permanently exclude anyone.
- * - Self-chains via waitUntil + authenticated HTTP when more pages remain.
+ * - Continues via Cloudflare Queues (preferred) or authenticated HTTP fallback.
  * - Does not send email; Shopify Messaging + Flow Workflow B deliver.
  */
 import type { AutomationSettings, ScheduleRun, Shop } from "@prisma/client";
-import { waitUntil } from "@vercel/functions";
 import prisma from "../db.server";
+import { scheduleBackground } from "../lib/execution-context.server";
 import { logger } from "../lib/logging.server";
 import { ScheduleRunStatus } from "../lib/prisma.server";
 import { SCHEDULE_WEEKDAYS_UTC } from "./consent.server";
@@ -39,11 +39,11 @@ import type { AdminGraphqlClient } from "../shopify/admin-graphql.server";
 
 export const DEFAULT_INTERVAL_HOURS = 72;
 export const SCHEDULER_TICK_MINUTES = 5;
-/** Stay under typical Hobby serverless limits while still paging 100. */
+/** Stay under Free Worker CPU budget while still paging 100 (I/O wait excluded). */
 export const SCHEDULER_TICK_BUDGET_MS = 8_000;
 export const SCHEDULER_TAG_CONCURRENCY = 5;
 export const SCHEDULER_CHAIN_DELAY_MS = 750;
-/** Cap waitUntil sleep so a chain still fires inside Hobby's ~300s function budget. */
+/** Cap delayed queue / HTTP resume (CF Queues max delay is 12h). */
 export const SCHEDULER_MAX_CHAIN_WAIT_MS = 280_000;
 export const SCHEDULER_SOFT_CAP_RESUME_MS = 60 * 60 * 1000;
 
@@ -645,7 +645,10 @@ function jobsAuthHeaders(): HeadersInit {
     : { "x-xloxi-schedule-continue": "1" };
 }
 
-/** Chain another tick while this isolate is still alive (Vercel Hobby-safe). */
+/**
+ * HTTP fallback continuation (manual /api/jobs/scheduler).
+ * Prefer Cloudflare Queues via `enqueueContinuation` on Workers.
+ */
 export function chainSchedulerContinuation(
   requestUrl: string,
   continueUrls: string[],
@@ -657,7 +660,7 @@ export function chainSchedulerContinuation(
   );
   for (const pathOrAbsolute of continueUrls) {
     const target = new URL(pathOrAbsolute, requestUrl);
-    waitUntil(
+    scheduleBackground(
       (async () => {
         await sleep(waitMs);
         try {
@@ -687,6 +690,8 @@ export async function runEmailScheduler(options?: {
   budgetMs?: number;
   dryRun?: boolean;
   requestUrl?: string;
+  /** Cloudflare Queues durable continuation (preferred over HTTP self-chain). */
+  enqueueContinuation?: (delayMs: number) => Promise<void>;
 }): Promise<SchedulerRunResult> {
   const workerId = options?.workerId ?? createWorkerId("scheduler");
   const now = options?.now ?? new Date();
@@ -763,12 +768,22 @@ export async function runEmailScheduler(options?: {
       mode: "flow_request_tags_cursor",
     });
 
-    if (options?.requestUrl && continueUrls.length > 0 && !options.dryRun) {
-      chainSchedulerContinuation(
-        options.requestUrl,
-        continueUrls,
-        continueDelayMs,
-      );
+    if (continueUrls.length > 0 && !options?.dryRun) {
+      if (options?.enqueueContinuation) {
+        scheduleBackground(
+          options.enqueueContinuation(continueDelayMs).catch((error) => {
+            logger.warn("scheduler_queue_continue_failed", {
+              name: error instanceof Error ? error.name : "unknown",
+            });
+          }),
+        );
+      } else if (options?.requestUrl) {
+        chainSchedulerContinuation(
+          options.requestUrl,
+          continueUrls,
+          continueDelayMs,
+        );
+      }
     }
   } catch (error) {
     metrics.errors += 1;
