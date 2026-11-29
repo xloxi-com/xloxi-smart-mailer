@@ -13,7 +13,6 @@ import {
   runEmailScheduler,
 } from "./scheduler.server";
 import {
-  DURABLE_LOCKS,
   releaseDurableLock,
   tryDurableLock,
 } from "./job-queue.server";

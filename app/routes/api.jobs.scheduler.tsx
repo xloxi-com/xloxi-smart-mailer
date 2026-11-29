@@ -3,6 +3,9 @@ import { authorizeJobsRequest } from "../lib/jobs-auth.server";
 import { logger } from "../lib/logging.server";
 import { runEmailScheduler } from "../services/scheduler.server";
 
+/** Fluid compute: Hobby max 300s; keep ticks short and self-chain for scale. */
+export const maxDuration = 300;
+
 /**
  * Mon/Thu schedule ticker (Vercel cron + self-chain continuations).
  * Authenticate with JOBS_SHARED_SECRET / CRON_SECRET.

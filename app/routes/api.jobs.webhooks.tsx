@@ -4,6 +4,9 @@ import { authorizeJobsRequest } from "../lib/jobs-auth.server";
 import { logger } from "../lib/logging.server";
 import { drainStaleWebhookBacklog } from "../services/webhook-backlog.server";
 
+/** Fluid compute: Hobby/Pro default max 300s. */
+export const maxDuration = 300;
+
 /**
  * Internal worker tick for durable webhook jobs.
  * Protect with JOBS_SHARED_SECRET / Cloud Scheduler OIDC.

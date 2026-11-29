@@ -43,6 +43,9 @@ export const SCHEDULER_TICK_MINUTES = 5;
 export const SCHEDULER_TICK_BUDGET_MS = 8_000;
 export const SCHEDULER_TAG_CONCURRENCY = 5;
 export const SCHEDULER_CHAIN_DELAY_MS = 750;
+/** Cap waitUntil sleep so a chain still fires inside Hobby's ~300s function budget. */
+export const SCHEDULER_MAX_CHAIN_WAIT_MS = 280_000;
+export const SCHEDULER_SOFT_CAP_RESUME_MS = 60 * 60 * 1000;
 
 export type TagRequestFn = (row: DueSubscriberRow) => Promise<void>;
 
@@ -60,6 +63,8 @@ export type SchedulerShopResult = {
   deferred: number;
   errors: number;
   hasMore: boolean;
+  /** Delay before self-chain (soft-cap / rate-limit wait, capped for serverless). */
+  continueDelayMs: number;
   status: string | null;
 };
 
@@ -139,6 +144,70 @@ async function refreshRunCounters(run: ScheduleRun): Promise<ScheduleRun> {
   });
 }
 
+const WAVE_BASELINE_PREFIX = "wave_baseline:";
+
+function parseWaveBaseline(lastError: string | null | undefined): number | null {
+  if (!lastError?.startsWith(WAVE_BASELINE_PREFIX)) return null;
+  const n = Number(lastError.slice(WAVE_BASELINE_PREFIX.length));
+  return Number.isFinite(n) ? n : null;
+}
+
+async function resumeScheduleRun(
+  existing: ScheduleRun,
+  options: { now: Date; pageSize: number },
+): Promise<ScheduleRun> {
+  const eligibleTotal = await countDueSubscribers(
+    existing.shopId,
+    options.now,
+  );
+
+  if (
+    existing.status === ScheduleRunStatus.DEFERRED &&
+    existing.nextAttemptAt &&
+    existing.nextAttemptAt > options.now
+  ) {
+    return existing;
+  }
+
+  const resumingSoftCap =
+    existing.lastError === "soft_hourly_cap" ||
+    existing.lastError === "shopify_rate_limited";
+
+  return prisma.scheduleRun.update({
+    where: { id: existing.id },
+    data: {
+      status: ScheduleRunStatus.RUNNING,
+      eligibleTotal: Math.max(existing.eligibleTotal, eligibleTotal),
+      pageSize: options.pageSize,
+      attemptCount: { increment: 1 },
+      startedAt: resumingSoftCap
+        ? options.now
+        : (existing.startedAt ?? options.now),
+      nextAttemptAt: null,
+      // Preserve wave baseline so soft hour counts only this wave's tags.
+      lastError: resumingSoftCap
+        ? `${WAVE_BASELINE_PREFIX}${existing.queued}`
+        : null,
+      completedAt: null,
+    },
+  });
+}
+
+/** Incomplete Mon/Thu runs must resume even on Tue/Wed/Fri/Sat/Sun. */
+async function findIncompleteScheduleRun(
+  shopId: string,
+): Promise<ScheduleRun | null> {
+  return prisma.scheduleRun.findFirst({
+    where: {
+      shopId,
+      status: {
+        in: [ScheduleRunStatus.RUNNING, ScheduleRunStatus.DEFERRED],
+      },
+    },
+    orderBy: { scheduleDate: "desc" },
+  });
+}
+
 async function openOrResumeScheduleRun(options: {
   shopId: string;
   now: Date;
@@ -157,26 +226,7 @@ async function openOrResumeScheduleRun(options: {
   });
 
   if (existing) {
-    if (
-      existing.status === ScheduleRunStatus.DEFERRED &&
-      existing.nextAttemptAt &&
-      existing.nextAttemptAt > options.now
-    ) {
-      return existing;
-    }
-    return prisma.scheduleRun.update({
-      where: { id: existing.id },
-      data: {
-        status: ScheduleRunStatus.RUNNING,
-        eligibleTotal: Math.max(existing.eligibleTotal, eligibleTotal),
-        pageSize: options.pageSize,
-        attemptCount: { increment: 1 },
-        startedAt: existing.startedAt ?? options.now,
-        nextAttemptAt: null,
-        lastError: null,
-        completedAt: null,
-      },
-    });
+    return resumeScheduleRun(existing, options);
   }
 
   return prisma.scheduleRun.create({
@@ -191,6 +241,19 @@ async function openOrResumeScheduleRun(options: {
       deferred: eligibleTotal,
     },
   });
+}
+
+function continueDelayUntil(
+  nextAttemptAt: Date | null | undefined,
+  now: Date,
+): number {
+  if (!nextAttemptAt || nextAttemptAt <= now) {
+    return SCHEDULER_CHAIN_DELAY_MS;
+  }
+  return Math.min(
+    Math.max(nextAttemptAt.getTime() - now.getTime(), SCHEDULER_CHAIN_DELAY_MS),
+    SCHEDULER_MAX_CHAIN_WAIT_MS,
+  );
 }
 
 async function sleep(ms: number): Promise<void> {
@@ -264,7 +327,7 @@ async function softThrottleRemaining(options: {
   scheduleDate: string;
   alreadyQueuedThisRun: number;
   pageSize: number;
-}): Promise<{ allowed: number; reason: string | null }> {
+}): Promise<{ allowed: number; reason: string | null; resumeAfterMs: number }> {
   const dayRun = await prisma.scheduleRun.findUnique({
     where: {
       shopId_scheduleDate: {
@@ -272,33 +335,41 @@ async function softThrottleRemaining(options: {
         scheduleDate: options.scheduleDate,
       },
     },
-    select: { queued: true, startedAt: true },
+    select: { queued: true, startedAt: true, lastError: true },
   });
   const dayQueued = dayRun?.queued ?? 0;
-  // Within an open run, treat queued volume as the hourly window signal too.
-  const hourQueued =
+  const hourWindowStart = new Date(options.now.getTime() - 60 * 60 * 1000);
+  const jobHourQueued = await countTaggedSince(options.shopId, hourWindowStart);
+
+  // Tag-only / dry-run: count only this soft-cap wave (baseline set on resume).
+  const waveBaseline = parseWaveBaseline(dayRun?.lastError);
+  let runHourQueued = 0;
+  if (waveBaseline != null) {
+    runHourQueued = Math.max(0, dayQueued - waveBaseline);
+  } else if (
     dayRun?.startedAt &&
     options.now.getTime() - dayRun.startedAt.getTime() <= 60 * 60 * 1000
-      ? dayQueued
-      : await countTaggedSince(
-          options.shopId,
-          new Date(options.now.getTime() - 60 * 60 * 1000),
-        );
+  ) {
+    runHourQueued = dayQueued;
+  }
+  const hourQueued = Math.max(jobHourQueued, runHourQueued);
 
   const hourLeft = Math.max(
     0,
     options.settings.maxEmailsPerHour - hourQueued - options.alreadyQueuedThisRun,
   );
-  const dayLeft = Math.max(
-    0,
-    options.settings.maxEmailsPerDay - dayQueued - options.alreadyQueuedThisRun,
-  );
-  const allowed = Math.min(options.pageSize, hourLeft, dayLeft);
+  // Soft daily caps the wave size only — never a hard same-day ceiling.
+  // Incomplete ScheduleRuns must finish Mon/Thu audiences the same calendar day.
+  const dayWave = Math.max(1, options.settings.maxEmailsPerDay);
+  const allowed = Math.min(options.pageSize, hourLeft, dayWave);
   if (allowed <= 0) {
-    if (dayLeft <= 0) return { allowed: 0, reason: "soft_daily_cap" };
-    if (hourLeft <= 0) return { allowed: 0, reason: "soft_hourly_cap" };
+    return {
+      allowed: 0,
+      reason: "soft_hourly_cap",
+      resumeAfterMs: SCHEDULER_SOFT_CAP_RESUME_MS,
+    };
   }
-  return { allowed, reason: null };
+  return { allowed, reason: null, resumeAfterMs: 0 };
 }
 
 async function defaultTagRequest(
@@ -336,22 +407,37 @@ async function scheduleShop(options: {
     deferred: 0,
     errors: 0,
     hasMore: false,
+    continueDelayMs: SCHEDULER_CHAIN_DELAY_MS,
     status: null,
   };
 
+  let run: ScheduleRun;
   if (!isMonThuUtc(options.now)) {
-    logger.info("scheduler_skipped_off_mon_thu", {
+    const incomplete = await findIncompleteScheduleRun(options.shop.id);
+    if (!incomplete) {
+      logger.info("scheduler_skipped_off_mon_thu", {
+        shop: options.shop.shopDomain,
+        weekday: options.now.getUTCDay(),
+      });
+      return result;
+    }
+    logger.info("scheduler_resume_off_schedule_day", {
       shop: options.shop.shopDomain,
+      scheduleDate: incomplete.scheduleDate,
+      status: incomplete.status,
       weekday: options.now.getUTCDay(),
     });
-    return result;
+    run = await resumeScheduleRun(incomplete, {
+      now: options.now,
+      pageSize,
+    });
+  } else {
+    run = await openOrResumeScheduleRun({
+      shopId: options.shop.id,
+      now: options.now,
+      pageSize,
+    });
   }
-
-  let run = await openOrResumeScheduleRun({
-    shopId: options.shop.id,
-    now: options.now,
-    pageSize,
-  });
   result.scheduleRunId = run.id;
   result.scheduleDate = run.scheduleDate;
   result.dueFound = run.eligibleTotal;
@@ -365,6 +451,29 @@ async function scheduleShop(options: {
     result.deferred = run.deferred;
     result.status = run.status;
     result.skippedLimit = run.deferred;
+    result.continueDelayMs = continueDelayUntil(run.nextAttemptAt, options.now);
+    return result;
+  }
+
+  const dueBeforePage = await countDueSubscribers(
+    options.shop.id,
+    options.now,
+  );
+  if (dueBeforePage === 0) {
+    run = await refreshRunCounters(run);
+    run = await prisma.scheduleRun.update({
+      where: { id: run.id },
+      data: {
+        status: ScheduleRunStatus.COMPLETED,
+        deferred: 0,
+        completedAt: options.now,
+        nextAttemptAt: null,
+        lastError: null,
+      },
+    });
+    result.hasMore = false;
+    result.deferred = 0;
+    result.status = run.status;
     return result;
   }
 
@@ -377,20 +486,22 @@ async function scheduleShop(options: {
     pageSize,
   });
   if (throttle.allowed <= 0) {
-    const nextAttemptAt = new Date(options.now.getTime() + 60 * 60 * 1000);
+    const resumeMs = throttle.resumeAfterMs || SCHEDULER_SOFT_CAP_RESUME_MS;
+    const nextAttemptAt = new Date(options.now.getTime() + resumeMs);
     run = await prisma.scheduleRun.update({
       where: { id: run.id },
       data: {
         status: ScheduleRunStatus.DEFERRED,
         nextAttemptAt,
         lastError: throttle.reason,
-        deferred: await countDueSubscribers(options.shop.id, options.now),
+        deferred: dueBeforePage,
       },
     });
     result.hasMore = true;
     result.deferred = run.deferred;
     result.skippedLimit = run.deferred;
     result.status = run.status;
+    result.continueDelayMs = continueDelayUntil(nextAttemptAt, options.now);
     logger.info("scheduler_soft_cap_deferred", {
       shop: options.shop.shopDomain,
       reason: throttle.reason,
@@ -464,13 +575,18 @@ async function scheduleShop(options: {
 
   let status: ScheduleRun["status"] = ScheduleRunStatus.RUNNING;
   let nextAttemptAt: Date | null = null;
-  let lastError: string | null = null;
+  // Keep soft-cap wave baseline across chained pages in the same hour window.
+  let lastError: string | null =
+    parseWaveBaseline(run.lastError) != null ? run.lastError : null;
 
   if (dueRemaining === 0) {
     status = ScheduleRunStatus.COMPLETED;
+    lastError = null;
   } else if (tagged.throttled) {
     status = ScheduleRunStatus.DEFERRED;
-    nextAttemptAt = new Date(options.now.getTime() + 60 * 60 * 1000);
+    nextAttemptAt = new Date(
+      options.now.getTime() + SCHEDULER_SOFT_CAP_RESUME_MS,
+    );
     lastError = "shopify_rate_limited";
   } else if (hasMore) {
     status = ScheduleRunStatus.RUNNING;
@@ -500,6 +616,7 @@ async function scheduleShop(options: {
   result.deferred = dueRemaining;
   result.skippedLimit = dueRemaining;
   result.status = run.status;
+  result.continueDelayMs = continueDelayUntil(run.nextAttemptAt, options.now);
 
   logger.info("scheduler_page_complete", {
     shop: options.shop.shopDomain,
@@ -532,12 +649,17 @@ function jobsAuthHeaders(): HeadersInit {
 export function chainSchedulerContinuation(
   requestUrl: string,
   continueUrls: string[],
+  delayMs: number = SCHEDULER_CHAIN_DELAY_MS,
 ): void {
+  const waitMs = Math.min(
+    Math.max(delayMs, 0),
+    SCHEDULER_MAX_CHAIN_WAIT_MS,
+  );
   for (const pathOrAbsolute of continueUrls) {
     const target = new URL(pathOrAbsolute, requestUrl);
     waitUntil(
       (async () => {
-        await sleep(SCHEDULER_CHAIN_DELAY_MS);
+        await sleep(waitMs);
         try {
           await fetch(target, {
             method: "POST",
@@ -578,6 +700,7 @@ export async function runEmailScheduler(options?: {
 
   const shops: SchedulerShopResult[] = [];
   const continueUrls: string[] = [];
+  let continueDelayMs = SCHEDULER_CHAIN_DELAY_MS;
   let anyLocked = false;
 
   try {
@@ -616,6 +739,10 @@ export async function runEmailScheduler(options?: {
         metrics.errors += shopResult.errors;
         if (shopResult.hasMore) {
           continueUrls.push("/api/jobs/scheduler");
+          continueDelayMs = Math.max(
+            continueDelayMs,
+            shopResult.continueDelayMs,
+          );
         }
         await pulseWorkerHeartbeat(heartbeatId, metrics);
       } finally {
@@ -632,11 +759,16 @@ export async function runEmailScheduler(options?: {
       shopCount: shops.length,
       tagged: metrics.accepted,
       continue: continueUrls.length > 0,
+      continueDelayMs,
       mode: "flow_request_tags_cursor",
     });
 
     if (options?.requestUrl && continueUrls.length > 0 && !options.dryRun) {
-      chainSchedulerContinuation(options.requestUrl, continueUrls);
+      chainSchedulerContinuation(
+        options.requestUrl,
+        continueUrls,
+        continueDelayMs,
+      );
     }
   } catch (error) {
     metrics.errors += 1;
