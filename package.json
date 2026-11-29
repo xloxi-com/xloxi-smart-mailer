@@ -37,7 +37,7 @@
   },
   "type": "module",
   "engines": {
-    "node": ">=22.12"
+    "node": ">=22"
   },
   "dependencies": {
     "@cloudflare/vite-plugin": "^1.70.2",
