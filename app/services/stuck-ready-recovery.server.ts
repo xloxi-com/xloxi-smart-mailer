@@ -2,16 +2,13 @@
  * Recover EmailJobs stuck in Flow READY when Workflow B never wrote
  * processed_batch_id / never removed xloxi-ready.
  *
- * Root cause: Workflow B triggers on newly added `xloxi-ready`. If that Flow
- * run misses Messaging/ack (rate limit, action failure, etc.) and the ready
- * tag remains, the app's READY reuse path only ensures the tag is present —
- * it does not remove+re-add — so Flow never re-fires.
- *
- * Safety:
+ * Safety (delivery-uncertain):
+ * - Missing processed_batch_id does **not** prove Messaging never sent.
+ * - Automatic recovery **never** pulses xloxi-ready (would risk duplicate email).
+ * - Auto path: reconcile when Shopify already acked, else safely abandon aged READY.
+ * - Unsafe ready-pulse is merchant-gated only (`allowUnsafePulse`).
  * - Never creates a new product selection / idempotency key.
- * - Reconciles first when Shopify already has processed_batch_id == pending.
- * - Only pulses ready after age + cooldown + retry budget.
- * - Does not treat acknowledgement as delivery proof (same as normal ack).
+ * - Abandon does not write processed_batch_id or subject history.
  */
 import {
   EmailJobStatus,
@@ -40,16 +37,22 @@ import {
 } from "./flow-tags.server";
 
 export const STUCK_READY_MIN_AGE_MS = 20 * 60 * 1000;
-export const STUCK_READY_RETRY_COOLDOWN_MS = 15 * 60 * 1000;
-export const STUCK_READY_MAX_RETRIES = 3;
 export const STUCK_READY_SETTLE_MS = 5_000;
+/** @deprecated Pulses are no longer part of automatic recovery. */
+export const STUCK_READY_RETRY_COOLDOWN_MS = 15 * 60 * 1000;
+/** @deprecated Pulses are no longer part of automatic recovery. */
+export const STUCK_READY_MAX_RETRIES = 0;
 export const STUCK_READY_ERROR_CODE = "stuck_ready_retry";
 
 export type StuckReadyDecision =
   | { action: "skip"; reason: string }
   | { action: "reconcile" }
-  | { action: "pulse" };
+  | { action: "abandon"; reason: string };
 
+/**
+ * Automatic decision: reconcile known Shopify acks, or abandon aged uncertain
+ * READY batches. Never returns a pulse action.
+ */
 export function decideStuckReadyAction(input: {
   now: Date;
   flowReadyAt: Date | null;
@@ -65,12 +68,12 @@ export function decideStuckReadyAction(input: {
   paused: boolean;
   eligible: boolean;
   minAgeMs?: number;
+  /** Ignored — retained for test/API compatibility. */
   cooldownMs?: number;
+  /** Ignored — retained for test/API compatibility. */
   maxRetries?: number;
 }): StuckReadyDecision {
   const minAgeMs = input.minAgeMs ?? STUCK_READY_MIN_AGE_MS;
-  const cooldownMs = input.cooldownMs ?? STUCK_READY_RETRY_COOLDOWN_MS;
-  const maxRetries = input.maxRetries ?? STUCK_READY_MAX_RETRIES;
 
   const marketing = (input.marketingState ?? "").toUpperCase();
   if (marketing !== "SUBSCRIBED") {
@@ -98,20 +101,11 @@ export function decideStuckReadyAction(input: {
     return { action: "skip", reason: "not_old_enough" };
   }
 
-  const priorRetries =
-    input.lastErrorCode === STUCK_READY_ERROR_CODE ? input.attemptCount : 0;
-  if (priorRetries >= maxRetries) {
-    return { action: "skip", reason: "retries_exhausted" };
-  }
-
-  if (
-    input.lastErrorCode === STUCK_READY_ERROR_CODE &&
-    input.now.getTime() - input.updatedAt.getTime() < cooldownMs
-  ) {
-    return { action: "skip", reason: "cooldown" };
-  }
-
-  return { action: "pulse" };
+  // Delivery uncertain: do not re-fire Workflow B. Release the gate safely.
+  return {
+    action: "abandon",
+    reason: "delivery_uncertain_no_auto_pulse",
+  };
 }
 
 async function sleep(ms: number): Promise<void> {
@@ -121,13 +115,16 @@ async function sleep(ms: number): Promise<void> {
 export type StuckReadyRecoveryResult = {
   batchId: string;
   subscriberId: string;
-  outcome: "acknowledged" | "pulsed" | "skipped" | "failed";
+  outcome: "acknowledged" | "pulsed" | "skipped" | "failed" | "abandoned";
   reason?: string;
   attemptCount?: number;
 };
 
 /**
- * Pulse xloxi-ready for one stuck READY batch without minting a new selection.
+ * Recover one stuck READY batch.
+ *
+ * Default: reconcile or abandon only.
+ * `allowUnsafePulse`: merchant-approved ready pulse (duplicate-email risk).
  */
 export async function recoverOneStuckReadyBatch(options: {
   client: AdminGraphqlClient;
@@ -138,8 +135,16 @@ export async function recoverOneStuckReadyBatch(options: {
   now?: Date;
   settleMs?: number;
   minAgeMs?: number;
-  /** Bypass age/cooldown for merchant-approved manual recovery of a named batch. */
+  /**
+   * @deprecated Use allowUnsafePulse. Previously forced a pulse; now only
+   * bypasses age for abandon/reconcile unless allowUnsafePulse is also set.
+   */
   force?: boolean;
+  /**
+   * Merchant-approved only. Re-adds xloxi-ready and may duplicate Messaging
+   * if the prior Flow run already sent.
+   */
+  allowUnsafePulse?: boolean;
 }): Promise<StuckReadyRecoveryResult> {
   const now = options.now ?? new Date();
   const settleMs = options.settleMs ?? STUCK_READY_SETTLE_MS;
@@ -179,27 +184,55 @@ export async function recoverOneStuckReadyBatch(options: {
     };
   }
 
-  const decision = options.force
-    ? snap.metafields.pendingBatchId === job.id &&
-      snap.metafields.processedBatchId === snap.metafields.pendingBatchId
-      ? ({ action: "reconcile" } as const)
-      : ({ action: "pulse" } as const)
-    : decideStuckReadyAction({
-        now,
-        flowReadyAt: job.flowReadyAt,
-        attemptCount: job.attemptCount,
-        lastErrorCode: job.lastErrorCode,
-        updatedAt: job.updatedAt,
-        shopifyPending: snap.metafields.pendingBatchId,
-        shopifyProcessed: snap.metafields.processedBatchId,
-        batchId: job.id,
-        marketingState: snap.marketingState,
-        mirrorConsent: job.subscriber.marketingConsentState,
-        isSuppressed: job.subscriber.isSuppressed,
-        paused: job.subscriber.paused,
-        eligible: job.subscriber.eligible,
-        minAgeMs: options.minAgeMs,
-      });
+  const alreadyAckedOnShopify =
+    snap.metafields.pendingBatchId === job.id &&
+    snap.metafields.processedBatchId === snap.metafields.pendingBatchId;
+
+  let decision: StuckReadyDecision;
+  if (alreadyAckedOnShopify) {
+    decision = { action: "reconcile" };
+  } else if (options.allowUnsafePulse) {
+    // Explicit merchant opt-in only — never from scheduler.
+    decision = {
+      action: "abandon",
+      reason: "unsafe_pulse_requested",
+    };
+    // Handled below via dedicated pulse path.
+  } else if (options.force) {
+    // Force without unsafe pulse: abandon even if not yet aged.
+    decision = {
+      action: "abandon",
+      reason: "delivery_uncertain_forced_abandon",
+    };
+  } else {
+    decision = decideStuckReadyAction({
+      now,
+      flowReadyAt: job.flowReadyAt,
+      attemptCount: job.attemptCount,
+      lastErrorCode: job.lastErrorCode,
+      updatedAt: job.updatedAt,
+      shopifyPending: snap.metafields.pendingBatchId,
+      shopifyProcessed: snap.metafields.processedBatchId,
+      batchId: job.id,
+      marketingState: snap.marketingState,
+      mirrorConsent: job.subscriber.marketingConsentState,
+      isSuppressed: job.subscriber.isSuppressed,
+      paused: job.subscriber.paused,
+      eligible: job.subscriber.eligible,
+      minAgeMs: options.minAgeMs,
+    });
+  }
+
+  if (options.allowUnsafePulse && !alreadyAckedOnShopify) {
+    return pulseStuckReadyUnsafe({
+      client: options.client,
+      shopDomain: options.shopDomain,
+      job,
+      snap,
+      now,
+      settleMs,
+    });
+  }
 
   if (decision.action === "skip") {
     return {
@@ -226,9 +259,49 @@ export async function recoverOneStuckReadyBatch(options: {
       batchId: job.id,
       subscriberId: job.subscriberId,
       outcome: ack.status === "acknowledged" ? "acknowledged" : "failed",
-      reason: ack.status === "acknowledged" ? "shopify_already_acked" : ack.status,
+      reason:
+        ack.status === "acknowledged" ? "shopify_already_acked" : ack.status,
     };
   }
+
+  const nextEmailAt =
+    job.subscriber.nextEmailAt && job.subscriber.nextEmailAt > now
+      ? job.subscriber.nextEmailAt
+      : new Date(now.getTime() + 3 * 24 * 60 * 60 * 1000);
+
+  return abandonStuckReadyBatch({
+    client: options.client,
+    shopDomain: options.shopDomain,
+    shopId: options.shopId,
+    batchId: job.id,
+    nextEmailAt,
+    reason: decision.reason,
+  });
+}
+
+async function pulseStuckReadyUnsafe(options: {
+  client: AdminGraphqlClient;
+  shopDomain: string;
+  job: {
+    id: string;
+    subscriberId: string;
+    attemptCount: number;
+    selectedSubjectFlowKey: string | null;
+    products: Array<{ handle: string | null }>;
+    subscriber: { shopifyCustomerGid: string };
+  };
+  snap: {
+    tags: string[];
+  };
+  now: Date;
+  settleMs: number;
+}): Promise<StuckReadyRecoveryResult> {
+  const { client, shopDomain, job, snap, now, settleMs } = options;
+
+  logger.warn("stuck_ready_unsafe_pulse_start", {
+    shop: shopDomain,
+    batchId: job.id,
+  });
 
   try {
     const handles = job.products
@@ -237,17 +310,12 @@ export async function recoverOneStuckReadyBatch(options: {
     const pickTags = handles.map(pickTagForHandle);
     const missingPicks = pickTags.filter((t) => !snap.tags.includes(t));
     if (missingPicks.length > 0) {
-      await tagsAdd(
-        options.client,
-        options.shopDomain,
-        job.subscriber.shopifyCustomerGid,
-        missingPicks,
-      );
+      await tagsAdd(client, shopDomain, job.subscriber.shopifyCustomerGid, missingPicks);
     }
 
     await setCustomerXloxiMetafields(
-      options.client,
-      options.shopDomain,
+      client,
+      shopDomain,
       job.subscriber.shopifyCustomerGid,
       [
         {
@@ -267,12 +335,10 @@ export async function recoverOneStuckReadyBatch(options: {
       ],
     );
 
-    // Flow B triggers on *newly added* xloxi-ready. Remove+re-add in one
-    // breath can coalesce into a no-op. Verify the tag is absent before add.
     if (hasReadyTag(snap.tags)) {
       await tagsRemove(
-        options.client,
-        options.shopDomain,
+        client,
+        shopDomain,
         job.subscriber.shopifyCustomerGid,
         [XLOXI_TAG_READY],
       );
@@ -282,8 +348,8 @@ export async function recoverOneStuckReadyBatch(options: {
     for (let i = 0; i < 6; i++) {
       await sleep(Math.max(1_000, Math.floor(settleMs / 2)));
       const mid = await fetchCustomerFlowSnapshot(
-        options.client,
-        options.shopDomain,
+        client,
+        shopDomain,
         job.subscriber.shopifyCustomerGid,
       );
       if (!mid || !hasReadyTag(mid.tags)) {
@@ -291,8 +357,8 @@ export async function recoverOneStuckReadyBatch(options: {
         break;
       }
       await tagsRemove(
-        options.client,
-        options.shopDomain,
+        client,
+        shopDomain,
         job.subscriber.shopifyCustomerGid,
         [XLOXI_TAG_READY],
       );
@@ -307,19 +373,17 @@ export async function recoverOneStuckReadyBatch(options: {
       };
     }
 
-    // Brief gap so Shopify emits a distinct "tags added" event for Flow B.
     await sleep(Math.max(2_000, settleMs));
-
     await tagsAdd(
-      options.client,
-      options.shopDomain,
+      client,
+      shopDomain,
       job.subscriber.shopifyCustomerGid,
       [XLOXI_TAG_READY],
     );
 
     const afterAdd = await fetchCustomerFlowSnapshot(
-      options.client,
-      options.shopDomain,
+      client,
+      shopDomain,
       job.subscriber.shopifyCustomerGid,
     );
     if (!afterAdd || !hasReadyTag(afterAdd.tags)) {
@@ -338,28 +402,22 @@ export async function recoverOneStuckReadyBatch(options: {
         attemptCount: nextAttempt,
         flowReadyAt: now,
         lastErrorCode: STUCK_READY_ERROR_CODE,
-        lastErrorMessage: `pulsed_ready_retry_${nextAttempt}`,
+        lastErrorMessage: `unsafe_pulsed_ready_${nextAttempt}`,
       },
-    });
-
-    logger.info("stuck_ready_pulsed", {
-      shop: options.shopDomain,
-      batchId: job.id,
-      attemptCount: nextAttempt,
     });
 
     return {
       batchId: job.id,
       subscriberId: job.subscriberId,
       outcome: "pulsed",
-      reason: "ready_tag_pulsed",
+      reason: "unsafe_ready_tag_pulsed",
       attemptCount: nextAttempt,
     };
   } catch (error) {
     const reason =
       error instanceof Error ? error.message.slice(0, 180) : "pulse_failed";
     logger.error("stuck_ready_pulse_failed", {
-      shop: options.shopDomain,
+      shop: shopDomain,
       batchId: job.id,
       reason,
     });
@@ -373,7 +431,7 @@ export async function recoverOneStuckReadyBatch(options: {
 }
 
 /**
- * Scan shop for stuck READY batches and recover up to `limit` safely.
+ * Scan shop for stuck READY batches — reconcile or abandon only (no pulse).
  */
 export async function recoverStuckReadyBatches(options: {
   client: AdminGraphqlClient;
@@ -396,7 +454,10 @@ export async function recoverStuckReadyBatches(options: {
     where: {
       shopId: options.shopId,
       flowStatus: FlowBatchStatus.READY,
-      OR: [{ flowReadyAt: { lte: cutoff } }, { flowReadyAt: null, updatedAt: { lte: cutoff } }],
+      OR: [
+        { flowReadyAt: { lte: cutoff } },
+        { flowReadyAt: null, updatedAt: { lte: cutoff } },
+      ],
     },
     orderBy: { flowReadyAt: "asc" },
     take: limit,
@@ -415,30 +476,6 @@ export async function recoverStuckReadyBatches(options: {
       minAgeMs,
     });
     results.push(result);
-
-    // After the retry budget is spent, release the gate so Mon/Thu can
-    // select again later. Does not claim Messaging sent.
-    if (result.reason === "retries_exhausted") {
-      const job = await prisma.emailJob.findUnique({
-        where: { id: row.id },
-        include: { subscriber: true },
-      });
-      if (job?.flowStatus === FlowBatchStatus.READY && job.subscriber) {
-        const nextEmailAt =
-          job.subscriber.nextEmailAt && job.subscriber.nextEmailAt > now
-            ? job.subscriber.nextEmailAt
-            : new Date(now.getTime() + 3 * 24 * 60 * 60 * 1000);
-        const abandoned = await abandonStuckReadyBatch({
-          client: options.client,
-          shopDomain: options.shopDomain,
-          shopId: options.shopId,
-          batchId: row.id,
-          nextEmailAt,
-          reason: "retries_exhausted_auto_abandon",
-        });
-        results[results.length - 1] = abandoned;
-      }
-    }
   }
 
   logger.info("stuck_ready_recovery_pass", {
@@ -446,6 +483,7 @@ export async function recoverStuckReadyBatches(options: {
     scanned: jobs.length,
     pulsed: results.filter((r) => r.outcome === "pulsed").length,
     acknowledged: results.filter((r) => r.outcome === "acknowledged").length,
+    abandoned: results.filter((r) => r.outcome === "abandoned").length,
     skipped: results.filter((r) => r.outcome === "skipped").length,
     failed: results.filter((r) => r.outcome === "failed").length,
   });
@@ -454,14 +492,7 @@ export async function recoverStuckReadyBatches(options: {
 }
 
 /**
- * Release a READY batch that Flow B will not acknowledge — without claiming a
- * Messaging send and without minting a new selection.
- *
- * - Marks EmailJob FAILED / CANCELLED-equivalent flowStatus FAILED
- * - Clears pendingBatchId locally + on Shopify
- * - Removes xloxi-ready only (keeps pick tags until next prepare)
- * - Does **not** write subject history or processed_batch_id
- * - Product history already committed at READY remains (no reselection)
+ * Release a READY batch without claiming Messaging sent and without a new selection.
  */
 export async function abandonStuckReadyBatch(options: {
   client: AdminGraphqlClient;
@@ -561,7 +592,7 @@ export async function abandonStuckReadyBatch(options: {
   return {
     batchId: job.id,
     subscriberId: job.subscriberId,
-    outcome: "skipped",
+    outcome: "abandoned",
     reason: `abandoned:${options.reason}`,
   };
 }

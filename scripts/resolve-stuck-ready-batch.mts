@@ -80,13 +80,17 @@ const before = {
   productHandles: job.products.map((p) => p.handle),
 };
 
+// Default: safe abandon/reconcile only. Unsafe pulse requires ALLOW_UNSAFE_PULSE=1
+// because missing processed_batch_id does not prove Messaging never sent.
+const allowUnsafePulse = process.env.ALLOW_UNSAFE_PULSE === "1";
 const pulse = await recoverOneStuckReadyBatch({
   client: admin,
   shopDomain: SHOP,
   shopId: shop.id,
   batchId: BATCH,
   intervalDays: settings.intervalDays,
-  force: true,
+  force: !allowUnsafePulse,
+  allowUnsafePulse,
   settleMs: 8_000,
 });
 

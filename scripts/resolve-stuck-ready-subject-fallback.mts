@@ -93,13 +93,15 @@ await setCustomerXloxiMetafields(admin, SHOP, job.subscriber.shopifyCustomerGid,
   },
 ]);
 
+const allowUnsafePulse = process.env.ALLOW_UNSAFE_PULSE === "1";
 const pulse = await recoverOneStuckReadyBatch({
   client: admin,
   shopDomain: SHOP,
   shopId: shop.id,
   batchId: BATCH,
   intervalDays: settings.intervalDays,
-  force: true,
+  force: !allowUnsafePulse,
+  allowUnsafePulse,
   settleMs: 10_000,
 });
 

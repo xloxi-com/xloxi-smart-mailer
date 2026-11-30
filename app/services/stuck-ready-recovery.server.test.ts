@@ -1,9 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { MarketingConsentState } from "../lib/prisma.server";
-import {
-  decideStuckReadyAction,
-  STUCK_READY_ERROR_CODE,
-} from "./stuck-ready-recovery.server";
+import { decideStuckReadyAction } from "./stuck-ready-recovery.server";
 
 const base = {
   now: new Date("2026-12-01T00:00:00.000Z"),
@@ -31,8 +28,11 @@ describe("decideStuckReadyAction", () => {
     ).toEqual({ action: "reconcile" });
   });
 
-  it("pulses aged READY batches that never got processed_batch_id", () => {
-    expect(decideStuckReadyAction(base)).toEqual({ action: "pulse" });
+  it("abandons aged READY batches when delivery is uncertain (never pulses)", () => {
+    expect(decideStuckReadyAction(base)).toEqual({
+      action: "abandon",
+      reason: "delivery_uncertain_no_auto_pulse",
+    });
   });
 
   it("skips when not old enough", () => {
@@ -45,33 +45,13 @@ describe("decideStuckReadyAction", () => {
     ).toEqual({ action: "skip", reason: "not_old_enough" });
   });
 
-  it("skips pending mismatch to avoid pulsing the wrong batch", () => {
+  it("skips pending mismatch to avoid touching the wrong batch", () => {
     expect(
       decideStuckReadyAction({
         ...base,
         shopifyPending: "other",
       }),
     ).toEqual({ action: "skip", reason: "pending_mismatch" });
-  });
-
-  it("respects cooldown and retry budget after prior pulses", () => {
-    expect(
-      decideStuckReadyAction({
-        ...base,
-        attemptCount: 1,
-        lastErrorCode: STUCK_READY_ERROR_CODE,
-        updatedAt: new Date("2026-11-30T23:55:00.000Z"),
-      }),
-    ).toEqual({ action: "skip", reason: "cooldown" });
-
-    expect(
-      decideStuckReadyAction({
-        ...base,
-        attemptCount: 3,
-        lastErrorCode: STUCK_READY_ERROR_CODE,
-        updatedAt: new Date("2026-11-30T20:00:00.000Z"),
-      }),
-    ).toEqual({ action: "skip", reason: "retries_exhausted" });
   });
 
   it("skips unsubscribed or ineligible mirrors", () => {

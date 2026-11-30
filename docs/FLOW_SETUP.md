@@ -61,16 +61,18 @@ Manage subject copy in **App → Email Subjects**.
 
 ## Stuck READY recovery
 
-If Workflow B misses Messaging/`processed_batch_id` while `xloxi-ready` remains, the batch stays `READY` forever because Flow only fires on **newly added** `xloxi-ready`.
+If Workflow B does not write `processed_batch_id` while `xloxi-ready` remains, the
+batch stays `READY`. **Missing acknowledgement does not prove Messaging never sent.**
 
-The app scheduler therefore runs `recoverStuckReadyBatches` on each tick:
+The app scheduler runs `recoverStuckReadyBatches` on each tick:
 
-1. Reconcile when Shopify already has `processed_batch_id == pending_batch_id`.
-2. Otherwise, after ≥20 minutes, **pulse** `xloxi-ready` (remove → settle → re-add) for the **same** batch — no new product selection / idempotency key.
-3. Cap retries (3) with a cooldown. After exhaustion, **abandon** the READY job
-   (FAILED, clear pending, remove `xloxi-ready`) without writing `processed_batch_id`
-   or subject history — so the subscriber can be selected again later. Product
+1. **Reconcile** when Shopify already has `processed_batch_id == pending_batch_id`.
+2. Otherwise, after ≥20 minutes with **uncertain delivery**, **abandon** the READY
+   job (FAILED, clear pending, remove `xloxi-ready`) — **never** auto-pulse
+   `xloxi-ready` (that can duplicate Messaging).
+3. Abandon does **not** write `processed_batch_id` or subject history. Product
    history already committed at READY stays reserved for that cycle.
+4. Unsafe ready-pulse is merchant-gated only (`allowUnsafePulse` / explicit script flag).
 
 ## Production checklist
 

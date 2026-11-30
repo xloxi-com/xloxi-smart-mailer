@@ -1,6 +1,8 @@
 /**
- * Prisma runtime exports for Vite SSR + Cloudflare Workers.
- * Re-exports the ESM shim over the generated wasm client.
+ * Prisma runtime exports.
+ *
+ * - Cloudflare Worker Vite build: `@prisma/client` → wasm shim (vite alias)
+ * - Node / tsx / Vitest: `@prisma/client` → generated library client (tsconfig paths)
  *
  * For the `Prisma` namespace types (`Prisma.EmailJobWhereInput`, etc.), also:
  *   import type { Prisma } from "@prisma/client";
@@ -18,7 +20,7 @@ import {
   AuditAction as AuditActionValue,
   FlowBatchStatus as FlowBatchStatusValue,
   ScheduleRunStatus as ScheduleRunStatusValue,
-} from "./prisma-client-shim.server";
+} from "@prisma/client";
 import type {
   AuditAction as AuditActionType,
   EmailEventType as EmailEventTypeType,
@@ -31,7 +33,7 @@ import type {
   SyncJobStatus as SyncJobStatusType,
   SyncJobType as SyncJobTypeType,
   WebhookEventStatus as WebhookEventStatusType,
-} from "../generated/prisma";
+} from "@prisma/client";
 
 const PrismaClient = PrismaClientValue;
 type PrismaClient = PrismaClientType;
