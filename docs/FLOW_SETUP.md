@@ -59,6 +59,19 @@ Manage subject copy in **App → Email Subjects**.
 - At most one pending/ready batch per subscriber.
 - Ambiguous acknowledgements are mirrored locally and **not** auto-retried.
 
+## Stuck READY recovery
+
+If Workflow B misses Messaging/`processed_batch_id` while `xloxi-ready` remains, the batch stays `READY` forever because Flow only fires on **newly added** `xloxi-ready`.
+
+The app scheduler therefore runs `recoverStuckReadyBatches` on each tick:
+
+1. Reconcile when Shopify already has `processed_batch_id == pending_batch_id`.
+2. Otherwise, after ≥20 minutes, **pulse** `xloxi-ready` (remove → settle → re-add) for the **same** batch — no new product selection / idempotency key.
+3. Cap retries (3) with a cooldown. After exhaustion, **abandon** the READY job
+   (FAILED, clear pending, remove `xloxi-ready`) without writing `processed_batch_id`
+   or subject history — so the subscriber can be selected again later. Product
+   history already committed at READY stays reserved for that cycle.
+
 ## Production checklist
 
 1. Keep **automation disabled** and **test mode on** until TEST_REPORT steps pass.

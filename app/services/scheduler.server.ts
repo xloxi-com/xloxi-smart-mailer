@@ -890,6 +890,32 @@ export async function runEmailScheduler(options?: {
       }
       anyLocked = true;
       try {
+        // Re-pulse aged READY batches so Workflow B can ack without a new selection.
+        if (!options?.dryRun && shop.automationSettings?.automationEnabled) {
+          try {
+            const { getOfflineAdmin } = await import(
+              "../shopify/offline-admin.server"
+            );
+            const { recoverStuckReadyBatches } = await import(
+              "./stuck-ready-recovery.server"
+            );
+            const { admin } = await getOfflineAdmin(shop.shopDomain);
+            await recoverStuckReadyBatches({
+              client: admin,
+              shopDomain: shop.shopDomain,
+              shopId: shop.id,
+              intervalDays: shop.automationSettings.intervalDays ?? 3,
+              now,
+              limit: 10,
+            });
+          } catch (error) {
+            logger.warn("stuck_ready_recovery_tick_failed", {
+              shop: shop.shopDomain,
+              name: error instanceof Error ? error.name : "unknown",
+            });
+          }
+        }
+
         const shopResult = await scheduleShop({
           shop,
           now,

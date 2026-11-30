@@ -177,6 +177,49 @@ export async function setCustomerXloxiMetafields(
   }
 }
 
+/** Delete app-owned customer metafields by key (idempotent). */
+export async function deleteCustomerXloxiMetafields(
+  client: AdminGraphqlClient,
+  shop: string,
+  customerGid: string,
+  keys: string[],
+): Promise<void> {
+  if (keys.length === 0) return;
+
+  const { data } = await adminGraphql<{
+    metafieldsDelete: {
+      deletedMetafields: Array<{ key: string } | null> | null;
+      userErrors: Array<{ message: string }>;
+    };
+  }>(
+    client,
+    `#graphql
+      mutation XloxiMetafieldsDelete($metafields: [MetafieldIdentifierInput!]!) {
+        metafieldsDelete(metafields: $metafields) {
+          deletedMetafields { key }
+          userErrors { message }
+        }
+      }`,
+    {
+      shop,
+      variables: {
+        metafields: keys.map((key) => ({
+          ownerId: customerGid,
+          namespace: XLOXI_METAFIELD_NAMESPACE,
+          key,
+        })),
+      },
+    },
+  );
+
+  const errors = data.metafieldsDelete.userErrors ?? [];
+  if (errors.length > 0) {
+    throw new Error(
+      errors.map((e) => e.message).join("; ") || "metafieldsDelete_failed",
+    );
+  }
+}
+
 /**
  * Ensure app-owned customer metafield definitions exist (idempotent).
  */

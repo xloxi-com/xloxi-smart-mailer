@@ -1,6 +1,7 @@
 /**
  * ESM named-export shim over Prisma's CommonJS wasm client.
  * Vite aliases `@prisma/client` → this file for Cloudflare Worker bundles.
+ * Node/tsx/Vitest resolve `@prisma/client` via tsconfig paths → generated/.
  */
 // eslint-disable-next-line import/namespace -- generated CJS wasm client
 import * as PrismaWasmNs from "../generated/prisma/wasm.js";

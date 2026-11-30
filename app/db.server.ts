@@ -60,15 +60,20 @@ export function createPrismaClient(connectionString: string): PrismaStore {
       : (["error"] as const);
 
   const isCf = isCloudflareRuntime();
+  // Avoid pg interpreting sslmode=require as verify-full when we pass ssl opts.
+  const poolUrl = connectionString
+    .replace(/([?&])sslmode=[^&]*/gi, "$1")
+    .replace(/[?&]$/, "");
   const pool = new Pool({
-    connectionString,
+    connectionString: poolUrl,
     // One socket per Worker invocation; Hyperdrive is the real pool.
     max: isCf ? 1 : 10,
     // Bounded wait — never hang an isolate on a stuck checkout.
     connectionTimeoutMillis: isCf ? 4_000 : 5_000,
     idleTimeoutMillis: isCf ? 10_000 : 30_000,
     allowExitOnIdle: false,
-    ssl: false,
+    // Worker→Hyperdrive must not TLS. Node→Supabase needs TLS without CA verify.
+    ssl: isCf ? false : { rejectUnauthorized: false },
   });
   const adapter = new PrismaPg(pool);
   const client = new PrismaClient({ adapter, log: [...log] });

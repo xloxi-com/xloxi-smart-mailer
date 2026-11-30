@@ -39,6 +39,10 @@ if (host === "localhost") {
 }
 
 export default defineConfig({
+  // Worker builds must use Prisma wasm; Node/tsx scripts use the library engine.
+  define: {
+    __PRISMA_WASM__: JSON.stringify(useCloudflareBuild ? "true" : "false"),
+  },
   server: {
     // Shopify CLI rotates Cloudflare tunnel hostnames; allow the configured
     // app host plus any *.trycloudflare.com tunnel (Vite leading-dot rule).
