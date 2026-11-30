@@ -36,3 +36,5 @@ database.sqlite
 worker-configuration.d.ts
 .hyperdrive-id.tmp
 .env.deploy.*
+tmp-nov30-recovery-plan.json
+tmp-*.json

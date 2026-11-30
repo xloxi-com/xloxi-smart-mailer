@@ -1,3 +1,11 @@
+/**
+ * Prisma access for Node (singleton) and Cloudflare Workers (request-scoped).
+ *
+ * Workers cannot reuse a TCP socket across request I/O contexts. A module-level
+ * Pool hangs the next request. Hyperdrive pools at the network edge; each
+ * Worker invocation uses max:1 and disconnects after background work settles.
+ */
+import { AsyncLocalStorage } from "node:async_hooks";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { Pool } from "pg";
 import { PrismaClient } from "./lib/prisma.server";
@@ -16,9 +24,19 @@ export type PrismaStore = {
   pool: Pool;
 };
 
+type PrismaRequestScope = {
+  store?: PrismaStore;
+  connectionString: string;
+};
+
+const prismaRequestScope = new AsyncLocalStorage<PrismaRequestScope>();
+
 function resolveDatasourceUrl(): string | undefined {
   const isDev = process.env.NODE_ENV !== "production";
-  if (process.env.CLOUDFLARE_HYPERDRIVE === "1" && process.env.DATABASE_URL?.trim()) {
+  if (
+    process.env.CLOUDFLARE_HYPERDRIVE === "1" &&
+    process.env.DATABASE_URL?.trim()
+  ) {
     return process.env.DATABASE_URL.trim();
   }
   if (isDev && process.env.DIRECT_URL?.trim()) {
@@ -27,27 +45,29 @@ function resolveDatasourceUrl(): string | undefined {
   return process.env.DATABASE_URL?.trim() || undefined;
 }
 
+function isCloudflareRuntime(): boolean {
+  return process.env.RUNTIME_PLATFORM === "cloudflare";
+}
+
 /**
  * Build Prisma + pg Pool.
  * Worker→Hyperdrive must use ssl:false (TLS is Hyperdrive→origin).
- *
- * Do NOT set allowExitOnIdle on Workers — it leaves the Pool unusable for
- * later queries in the same isolate/request after an idle gap.
  */
-export function createPrismaClient(
-  connectionString: string,
-): PrismaStore {
+export function createPrismaClient(connectionString: string): PrismaStore {
   const log =
     process.env.NODE_ENV === "development"
       ? (["error", "warn"] as const)
       : (["error"] as const);
 
-  const isCf = process.env.RUNTIME_PLATFORM === "cloudflare";
+  const isCf = isCloudflareRuntime();
   const pool = new Pool({
     connectionString,
-    // Auth is memoized; max:1 matches the proven health.ready pattern.
+    // One socket per Worker invocation; Hyperdrive is the real pool.
     max: isCf ? 1 : 10,
-    connectionTimeoutMillis: 5_000,
+    // Bounded wait — never hang an isolate on a stuck checkout.
+    connectionTimeoutMillis: isCf ? 4_000 : 5_000,
+    idleTimeoutMillis: isCf ? 10_000 : 30_000,
+    allowExitOnIdle: false,
     ssl: false,
   });
   const adapter = new PrismaPg(pool);
@@ -59,7 +79,7 @@ export function resolveWorkerDatasourceUrl(): string {
   const connectionString = resolveDatasourceUrl();
   if (!connectionString) {
     throw new Error(
-      process.env.RUNTIME_PLATFORM === "cloudflare"
+      isCloudflareRuntime()
         ? "DATABASE_URL / Hyperdrive binding missing after applyWorkerEnv"
         : "DATABASE_URL is not set",
     );
@@ -73,12 +93,47 @@ export async function disposePrismaStore(store: PrismaStore): Promise<void> {
 }
 
 /**
- * Lazy PrismaClient. On Workers, create on first use inside the request
- * (same timing as the working health.ready / local session probes).
+ * Run `fn` with a request-scoped Prisma client (Cloudflare Workers).
+ * Creates the client lazily on first getPrismaClient() inside `fn`.
+ */
+export function runWithRequestPrisma<T>(fn: () => Promise<T>): Promise<T> {
+  const connectionString = resolveWorkerDatasourceUrl();
+  const scope: PrismaRequestScope = { connectionString };
+  return prismaRequestScope.run(scope, fn);
+}
+
+/** Snapshot current request-scoped store for waitUntil disposal. */
+export function takeRequestPrismaStore(): PrismaStore | null {
+  const scope = prismaRequestScope.getStore();
+  if (!scope?.store) return null;
+  const store = scope.store;
+  scope.store = undefined;
+  return store;
+}
+
+/**
+ * Lazy PrismaClient.
+ * - Cloudflare + ALS scope → one client per invocation
+ * - Node / tests → process singleton
  */
 export function getPrismaClient(): InstanceType<typeof PrismaClient> {
   const connectionString = resolveWorkerDatasourceUrl();
+  const scope = prismaRequestScope.getStore();
 
+  if (scope) {
+    if (scope.store && scope.connectionString === connectionString) {
+      return scope.store.client;
+    }
+    if (scope.store) {
+      void disposePrismaStore(scope.store);
+      scope.store = undefined;
+    }
+    scope.connectionString = connectionString;
+    scope.store = createPrismaClient(connectionString);
+    return scope.store.client;
+  }
+
+  // Outside a Worker request scope (Node scripts, Vitest, accidental CF path).
   if (
     global.prismaGlobal &&
     global.prismaDatasourceUrl === connectionString
@@ -102,8 +157,10 @@ export function initDb(): InstanceType<typeof PrismaClient> {
   return getPrismaClient();
 }
 
-/** Snapshot current store for waitUntil disposal (Workers). */
+/** @deprecated Prefer takeRequestPrismaStore — clears the Node singleton. */
 export function takePrismaStore(): PrismaStore | null {
+  const scoped = takeRequestPrismaStore();
+  if (scoped) return scoped;
   if (!global.prismaGlobal || !global.prismaPoolGlobal) return null;
   const store = {
     client: global.prismaGlobal,
@@ -116,6 +173,11 @@ export function takePrismaStore(): PrismaStore | null {
 }
 
 export function resetPrismaClient(): void {
+  const scope = prismaRequestScope.getStore();
+  if (scope?.store) {
+    void disposePrismaStore(scope.store);
+    scope.store = undefined;
+  }
   void global.prismaGlobal?.$disconnect().catch(() => undefined);
   void global.prismaPoolGlobal?.end().catch(() => undefined);
   global.prismaGlobal = undefined;

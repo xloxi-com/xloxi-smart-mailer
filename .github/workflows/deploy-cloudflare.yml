@@ -1,5 +1,5 @@
 # Deploy XLOXI Smart Mailer to Cloudflare Workers on every push to main.
-# Requires repo secret CLOUDFLARE_API_TOKEN (user token: Workers Scripts Edit on account a6b4c2…).
+# Requires repo secret CLOUDFLARE_API_TOKEN (Workers Scripts Edit on account a6b4c2…).
 # Runtime secrets are preserved by wrangler deploy; vars keep EMAIL_SENDING_ENABLED=false.
 name: Deploy Cloudflare
 
@@ -10,7 +10,7 @@ on:
 
 concurrency:
   group: deploy-cloudflare-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -66,14 +66,32 @@ jobs:
           SHOPIFY_APP_URL: https://xloxi-smart-mailer.nirojannirojan68.workers.dev
           SHOPIFY_APP_SKIP_ENV_VALIDATION: "1"
 
-      - name: Deploy Worker
-        uses: cloudflare/wrangler-action@v3
-        with:
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ env.CLOUDFLARE_ACCOUNT_ID }}
-          command: deploy --config ./build/server/wrangler.json
+      - name: Assert Monday/Thursday cron in build output
+        run: |
+          set -euo pipefail
+          node -e "
+            const fs = require('fs');
+            const cfg = JSON.parse(fs.readFileSync('./build/server/wrangler.json','utf8'));
+            const crons = cfg.triggers?.crons || [];
+            console.log(JSON.stringify({ crons, account_id: cfg.account_id }, null, 2));
+            if (!crons.includes('0 14 * * MON,THU')) {
+              console.error('expected cron 0 14 * * MON,THU, got', crons);
+              process.exit(1);
+            }
+          "
 
-      - name: Verify production health
+      # Use project wrangler directly (same path as local npm run deploy:cf).
+      # wrangler-action@v3 was failing with opaque npx exit 1 on this repo.
+      - name: Deploy Worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ env.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx wrangler deploy --config ./build/server/wrangler.json
+
+      - name: Verify production health and cron
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ env.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -euo pipefail
           body="$(curl -fsS https://xloxi-smart-mailer.nirojannirojan68.workers.dev/health)"
@@ -82,3 +100,7 @@ jobs:
           echo "$body" | grep -q '"schedulerEnabled":true'
           echo "$body" | grep -q '"emailSendingEnabled":false'
           curl -fsS https://xloxi-smart-mailer.nirojannirojan68.workers.dev/health/ready | grep -q '"status":"ready"'
+          schedules="$(curl -fsS -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/scripts/xloxi-smart-mailer/schedules")"
+          echo "$schedules"
+          echo "$schedules" | grep -q '0 14 \* \* MON,THU'

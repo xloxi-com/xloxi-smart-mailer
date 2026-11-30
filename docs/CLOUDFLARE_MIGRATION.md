@@ -162,17 +162,25 @@ Preserve runtime secrets (`SCHEDULER_ENABLED=true`, Shopify secrets, jobs secret
 
 ## Missed Monday 2026-11-30 (do not send until approved)
 
-The old cron `0 14 * * 1,4` did not run on Monday 2026-11-30 (Cloudflare `1` is Sunday). Preview who was due at `2026-11-30T14:00:00.000Z` and still has no `EmailJob` that UTC day:
+The old cron `0 14 * * 1,4` did not run on Monday 2026-11-30 (Cloudflare `1` is Sunday). Revalidate and prepare a recovery plan (read-only):
 
 ```bash
+npx tsx --env-file=.env scripts/prepare-nov30-recovery.mts
+# optional earlier preview:
 npx tsx --env-file=.env scripts/preview-missed-schedule.mts
 ```
 
-The script is read-only. It does not print email addresses and does not write tags, jobs, product history, or subject cycles.
+Scripts do not print email addresses and do not write tags, jobs, product history, or subject cycles. `prepare-nov30-recovery.mts` writes `tmp-nov30-recovery-plan.json` (gitignored locally if present).
 
 Recovery, after explicit merchant approval only:
 
 - Keep `EMAIL_SENDING_ENABLED=false`. Messaging stays on Workflow B. Leave Workflow A off so the app scheduler is the only tagger.
-- Run the existing scheduler for that audience. Idempotency key stays `flow-request:{subscriberId}:{nextEmailAt}` (`@@unique([shopId, idempotencyKey])`), so a second tick cannot duplicate a batch.
+- Audience = `stillEligibleNow` from the plan only.
+- Idempotency key stays `flow-request:{subscriberId}:{nextEmailAt}` (`@@unique([shopId, idempotencyKey])`).
+- After READY, set `nextEmailAt` to **2026-12-07T14:00:00.000Z** so recovered customers are not duplicated by the normal Thursday **2026-12-03 14:00 UTC** campaign.
 - Do not reset `currentCycleNumber`, `subjectCycleNumber`, `ProductHistory`, or `SubjectHistory`.
-- Do not execute this from a deploy or a cron fix. Wait for approval, then a forced scheduler tick scoped to the preview IDs.
+- Do not execute from a deploy. Wait for merchant approval.
+
+## Prisma / Hyperdrive on Workers
+
+Each `fetch` / `scheduled` / `queue` invocation uses AsyncLocalStorage request-scoped Prisma (`max:1`, `connectionTimeoutMillis:4000`). Background webhook work is tracked and settled before the request pool disconnects via `waitUntil`. Do not reintroduce a module-level Prisma Pool on Cloudflare.

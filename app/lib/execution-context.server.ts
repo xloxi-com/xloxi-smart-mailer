@@ -1,16 +1,43 @@
 /**
- * Platform-agnostic background continuation (Cloudflare ctx.waitUntil).
- * Replaces @vercel/functions waitUntil for Workers Free Plan.
+ * Request-scoped Cloudflare ExecutionContext + background waitUntil tracking.
+ * Uses AsyncLocalStorage so concurrent Workers requests cannot clobber each other.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 
-let activeContext: ExecutionContext | null = null;
+export type WorkerRequestScope = {
+  ctx: ExecutionContext;
+  /** Background tasks registered during this invocation (webhook drain, etc.). */
+  background: Promise<unknown>[];
+};
+
+const requestScope = new AsyncLocalStorage<WorkerRequestScope>();
+
+/** @deprecated Prefer runWithWorkerRequest — kept for tests that set ctx only. */
+let legacyContext: ExecutionContext | null = null;
 
 export function setExecutionContext(ctx: ExecutionContext | null): void {
-  activeContext = ctx;
+  legacyContext = ctx;
 }
 
 export function getExecutionContext(): ExecutionContext | null {
-  return activeContext;
+  return requestScope.getStore()?.ctx ?? legacyContext;
+}
+
+export function getWorkerRequestScope(): WorkerRequestScope | undefined {
+  return requestScope.getStore();
+}
+
+/**
+ * Run `fn` with an isolated ExecutionContext for this invocation.
+ * Background work scheduled inside is tracked so callers can wait before
+ * disposing request-scoped resources (Prisma).
+ */
+export function runWithWorkerRequest<T>(
+  ctx: ExecutionContext,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const scope: WorkerRequestScope = { ctx, background: [] };
+  return requestScope.run(scope, fn);
 }
 
 /**
@@ -18,11 +45,24 @@ export function getExecutionContext(): ExecutionContext | null {
  * Falls back to fire-and-forget outside Workers (tests / Node scripts).
  */
 export function scheduleBackground(work: Promise<unknown>): void {
-  if (activeContext) {
-    activeContext.waitUntil(work);
+  const scope = requestScope.getStore();
+  if (scope) {
+    scope.background.push(work);
+    scope.ctx.waitUntil(work);
+    return;
+  }
+  if (legacyContext) {
+    legacyContext.waitUntil(work);
     return;
   }
   void work.catch(() => {
     // Caller should already log; swallow unhandled rejection in fallback.
   });
+}
+
+/** Settle all background tasks registered in the current request scope. */
+export async function waitForRequestBackground(): Promise<void> {
+  const scope = requestScope.getStore();
+  if (!scope || scope.background.length === 0) return;
+  await Promise.allSettled(scope.background);
 }
