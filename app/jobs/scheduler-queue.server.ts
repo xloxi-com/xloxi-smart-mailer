@@ -4,7 +4,8 @@
  * Free Plan constraints (measured against published limits):
  * - Queues: 10,000 operations/day (each send + consume ≈ 2 ops)
  * - Worker CPU: 10 ms / invocation on Free (I/O wait does not count)
- * - Cron: Mon/Thu 14:00 UTC via wrangler triggers
+ * - Cron: Monday/Thursday 14:00 UTC (`0 14 * * MON,THU` in wrangler.jsonc).
+ *   Cloudflare numeric weekdays are 1=Sunday…7=Saturday; do not use 1,4.
  *
  * Design: each queue message processes one resumable tick (≤100 tags / cursor page).
  * Soft-cap / more-pages → enqueue another message with delaySeconds (durable resume).

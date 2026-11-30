@@ -57,7 +57,7 @@ Active app version: **`cloudflare-workers-prod`**
 | CPU / invocation | 10 ms (I/O excluded) | Queue ticks ≤100 tags; soft-cap delay; SSR Admin already verified |
 | Queues | 10k ops/day | ~2 ops/page; 10k subscribers ≈ 200 ops/wave |
 | Retries | Consumer `max_retries: 5` + app re-enqueue backoff (≤8 attempts) → DLQ |
-| Cron | Included | `0 14 * * 1,4` |
+| Cron | Included | `0 14 * * MON,THU` (Monday and Thursday 14:00 UTC). Numeric `1,4` is Sunday and Wednesday on Cloudflare (1=Sunday … 7=Saturday) and must not be used. JS `getUTCDay()` 1=Monday, 4=Thursday stays in `SCHEDULE_WEEKDAYS_UTC`. |
 | Hyperdrive | Included | Binding `34d11ff9…` → existing Supabase |
 | Audience | No fixed cap | Cursor pages of 100 until due set exhausted; incomplete runs resume off Mon/Thu |
 
@@ -106,7 +106,7 @@ curl -sS -H "Authorization: Bearer $JOBS_SHARED_SECRET" \
   "https://xloxi-smart-mailer.nirojannirojan68.workers.dev/api/jobs/scheduler"
 ```
 
-6. Monitor first Mon/Thu **14:00 UTC** in Cloudflare → Workers → `xloxi-smart-mailer` → Logs / Queues (lag, retries, DLQ).
+6. Monitor the next **Monday or Thursday 14:00 UTC** trigger (`0 14 * * MON,THU`) in Cloudflare → Workers → `xloxi-smart-mailer` → Triggers / Logs / Queues (lag, retries, DLQ). A numeric `1,4` trigger fires Sunday and Wednesday and must be replaced before relying on it.
 7. To disable again immediately:
 
 ```bash
@@ -159,3 +159,20 @@ npm run deploy:cf
 ```
 
 Preserve runtime secrets (`SCHEDULER_ENABLED=true`, Shopify secrets, jobs secret). Plain vars stay `EMAIL_SENDING_ENABLED=false`.
+
+## Missed Monday 2026-11-30 (do not send until approved)
+
+The old cron `0 14 * * 1,4` did not run on Monday 2026-11-30 (Cloudflare `1` is Sunday). Preview who was due at `2026-11-30T14:00:00.000Z` and still has no `EmailJob` that UTC day:
+
+```bash
+npx tsx --env-file=.env scripts/preview-missed-schedule.mts
+```
+
+The script is read-only. It does not print email addresses and does not write tags, jobs, product history, or subject cycles.
+
+Recovery, after explicit merchant approval only:
+
+- Keep `EMAIL_SENDING_ENABLED=false`. Messaging stays on Workflow B. Leave Workflow A off so the app scheduler is the only tagger.
+- Run the existing scheduler for that audience. Idempotency key stays `flow-request:{subscriberId}:{nextEmailAt}` (`@@unique([shopId, idempotencyKey])`), so a second tick cannot duplicate a batch.
+- Do not reset `currentCycleNumber`, `subjectCycleNumber`, `ProductHistory`, or `SubjectHistory`.
+- Do not execute this from a deploy or a cron fix. Wait for approval, then a forced scheduler tick scoped to the preview IDs.

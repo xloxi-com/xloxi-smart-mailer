@@ -79,7 +79,12 @@ export function maskEmail(email: string): string {
   return `${visible}***@${domain}`;
 }
 
-/** Monday + Thursday (UTC getUTCDay): two sends per week without drift. */
+/**
+ * Monday + Thursday via JS Date.getUTCDay() (0=Sunday … 6=Saturday).
+ * 1 = Monday, 4 = Thursday. Do not copy these numbers into Cloudflare
+ * Cron Triggers: there 1 = Sunday and 7 = Saturday. The Worker cron is
+ * `0 14 * * MON,THU` in wrangler.jsonc.
+ */
 export const SCHEDULE_WEEKDAYS_UTC = [1, 4] as const;
 export const SCHEDULE_HOUR_UTC = 14;
 

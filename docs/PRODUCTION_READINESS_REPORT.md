@@ -56,4 +56,4 @@ Automatic Flow selection, Messaging delivery (Workflow B), acknowledgement, and 
 - Safe webhook backlog drain (`stale_backlog_drained`) on jobs tick  
 - Mon/Thu-only app scheduler + overflow logging  
 - First-send stagger ≤ 59 minutes  
-- Daily crons: `/api/jobs/webhooks` 12:00 UTC, `/api/jobs/scheduler` 14:30 UTC  
+- Cloudflare Cron Trigger (corrected 2026-12-01): `0 14 * * MON,THU` at 14:00 UTC. Numeric `1,4` is Sunday/Wednesday on Cloudflare and was the missed 2026-11-30 run.  

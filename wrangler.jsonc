@@ -12,9 +12,11 @@
     "enabled": true
   },
   "upload_source_maps": true,
-  // Mon/Thu 14:00 UTC. Keep SCHEDULER_ENABLED secret false until Vercel crons are off.
+  // Monday + Thursday 14:00 UTC.
+  // Cloudflare cron weekdays are 1=Sunday … 7=Saturday, so numeric 1,4 is
+  // Sunday and Wednesday. Named days are Monday and Thursday.
   "triggers": {
-    "crons": ["0 14 * * 1,4"]
+    "crons": ["0 14 * * MON,THU"]
   },
   "queues": {
     "producers": [

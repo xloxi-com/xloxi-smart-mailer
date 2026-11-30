@@ -71,7 +71,8 @@ export default {
   },
 
   /**
-   * Mon/Thu 14:00 UTC — enqueue a durable scheduler tick (no bulk send).
+   * Monday/Thursday 14:00 UTC (`0 14 * * MON,THU`) — enqueue a durable
+   * scheduler tick (no bulk send). JS still uses getUTCDay 1=Monday, 4=Thursday.
    * No-ops while SCHEDULER_ENABLED !== "true".
    */
   async scheduled(controller, env, ctx) {
