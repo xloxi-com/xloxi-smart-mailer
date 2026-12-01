@@ -12,14 +12,16 @@ import { boundary } from "@shopify/shopify-app-react-router/server";
 import { requireAdminAuth } from "../shopify/auth.server";
 import { ensureShop } from "../services/shop.server";
 import {
-  exclusionReasonLabel,
   exportUpcomingCampaignCsv,
   getUpcomingCampaignSummary,
   listUpcomingCampaignAudience,
   resolveNextCampaignAt,
-  type UpcomingCampaignStatus,
 } from "../services/upcoming-campaign.server";
 import { clampPage, formatDateTime } from "../utils/admin-format";
+import {
+  exclusionReasonLabel,
+  type UpcomingCampaignStatus,
+} from "../utils/upcoming-campaign";
 
 function StatCard({
   label,

@@ -7,21 +7,19 @@
 import type { MarketingConsentState, Prisma } from "@prisma/client";
 import prisma from "../db.server";
 import { MarketingConsentState as Consent } from "../lib/prisma.server";
+import {
+  exclusionReasonLabel,
+  type ExclusionReason,
+  type UpcomingCampaignStatus,
+} from "../utils/upcoming-campaign";
 import { nextScheduledSlot, SCHEDULE_HOUR_UTC } from "./consent.server";
 import { countDueSubscribers } from "./schedule-audience.server";
 
 export const SRI_LANKA_TIMEZONE = "Asia/Colombo";
 export const UPCOMING_CAMPAIGN_PAGE_SIZE = 25;
 
-export type ExclusionReason =
-  | "not_subscribed"
-  | "suppressed"
-  | "paused"
-  | "ineligible"
-  | "pending_batch"
-  | "not_due_yet";
-
-export type UpcomingCampaignStatus = "scheduled" | "not_scheduled";
+export type { ExclusionReason, UpcomingCampaignStatus };
+export { exclusionReasonLabel };
 
 export type UpcomingCampaignRow = {
   id: string;
@@ -124,30 +122,6 @@ export function isScheduledForCampaign(input: {
   campaignAt: Date;
 }): boolean {
   return classifyUpcomingExclusion(input) === null;
-}
-
-function exclusionLabel(reason: ExclusionReason): string {
-  switch (reason) {
-    case "not_subscribed":
-      return "Not subscribed / invalid consent";
-    case "suppressed":
-      return "Suppressed";
-    case "paused":
-      return "Paused";
-    case "ineligible":
-      return "Ineligible";
-    case "pending_batch":
-      return "Unresolved pending batch";
-    case "not_due_yet":
-      return "Next email after campaign";
-    default:
-      return reason;
-  }
-}
-
-export function exclusionReasonLabel(reason: ExclusionReason | null): string {
-  if (!reason) return "";
-  return exclusionLabel(reason);
 }
 
 type CountRow = {
