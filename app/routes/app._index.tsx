@@ -52,7 +52,14 @@ export default function DashboardPage() {
 
   return (
     <s-page heading="Dashboard">
-      <s-button slot="primary-action" href="/app/flow" variant="primary">
+      <s-button
+        slot="primary-action"
+        href="/app/upcoming-campaign"
+        variant="primary"
+      >
+        Upcoming campaign
+      </s-button>
+      <s-button slot="secondary-actions" href="/app/flow" variant="secondary">
         Flow integration
       </s-button>
 

@@ -54,6 +54,7 @@ export default function App() {
     <AppProvider apiKey={apiKey}>
       <s-app-nav>
         <s-link href="/app">Dashboard</s-link>
+        <s-link href="/app/upcoming-campaign">Upcoming Campaign</s-link>
         <s-link href="/app/products">Products</s-link>
         <s-link href="/app/subscribers">Subscribers</s-link>
         <s-link href="/app/selection">Random Selection</s-link>
