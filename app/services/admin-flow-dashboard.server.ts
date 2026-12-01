@@ -83,7 +83,20 @@ export async function getFlowDashboardStats(shopId: string) {
               AND paused = false
               AND "marketingConsentState" = 'SUBSCRIBED'
               AND "pendingBatchId" IS NULL
-              AND ("nextEmailAt" IS NULL OR "nextEmailAt" <= NOW())
+              AND (
+                "nextEmailAt" IS NULL
+                OR "nextEmailAt" < CASE
+                  WHEN EXTRACT(DOW FROM NOW() AT TIME ZONE 'UTC') IN (1, 4)
+                  THEN date_trunc('day', NOW() AT TIME ZONE 'UTC')
+                       + INTERVAL '14 hours'
+                       + CASE
+                           WHEN EXTRACT(DOW FROM NOW() AT TIME ZONE 'UTC') = 1
+                           THEN INTERVAL '3 days'
+                           ELSE INTERVAL '4 days'
+                         END
+                  ELSE NOW()
+                END
+              )
           ) AS due_subscribers
       `,
       prisma.shop.findUniqueOrThrow({

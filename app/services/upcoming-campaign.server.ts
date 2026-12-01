@@ -12,7 +12,12 @@ import {
   type ExclusionReason,
   type UpcomingCampaignStatus,
 } from "../utils/upcoming-campaign";
-import { nextScheduledSlot, SCHEDULE_HOUR_UTC } from "./consent.server";
+import {
+  campaignSlotEndExclusive,
+  isDueForCampaignSlot,
+  nextScheduledSlot,
+  SCHEDULE_HOUR_UTC,
+} from "./consent.server";
 import { countDueSubscribers } from "./schedule-audience.server";
 
 export const SRI_LANKA_TIMEZONE = "Asia/Colombo";
@@ -106,7 +111,7 @@ export function classifyUpcomingExclusion(input: {
   if (input.paused) return "paused";
   if (!input.eligible) return "ineligible";
   if (input.pendingBatchId) return "pending_batch";
-  if (input.nextEmailAt != null && input.nextEmailAt.getTime() > input.campaignAt.getTime()) {
+  if (!isDueForCampaignSlot(input.nextEmailAt, input.campaignAt)) {
     return "not_due_yet";
   }
   return null;
@@ -212,7 +217,7 @@ export async function getUpcomingCampaignSummary(options: {
             AND eligible = true
             AND "pendingBatchId" IS NULL
             AND "nextEmailAt" IS NOT NULL
-            AND "nextEmailAt" > ${campaignAt}
+            AND "nextEmailAt" >= ${campaignSlotEndExclusive(campaignAt)}
         ) AS excl_not_due_yet
     `,
     countDueSubscribers(options.shopId, campaignAt),
@@ -268,13 +273,14 @@ function audienceWhere(options: {
     ];
   }
 
+  const deadline = campaignSlotEndExclusive(options.campaignAt);
   const scheduled: Prisma.SubscriberWhereInput = {
     eligible: true,
     isSuppressed: false,
     paused: false,
     marketingConsentState: Consent.SUBSCRIBED,
     pendingBatchId: null,
-    OR: [{ nextEmailAt: null }, { nextEmailAt: { lte: options.campaignAt } }],
+    OR: [{ nextEmailAt: null }, { nextEmailAt: { lt: deadline } }],
   };
 
   if (options.status === "scheduled") {

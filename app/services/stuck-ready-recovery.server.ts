@@ -35,6 +35,7 @@ import {
   hasReadyTag,
   pickTagForHandle,
 } from "./flow-tags.server";
+import { calculateNextEmailAt } from "./consent.server";
 
 export const STUCK_READY_MIN_AGE_MS = 20 * 60 * 1000;
 export const STUCK_READY_SETTLE_MS = 5_000;
@@ -264,10 +265,16 @@ export async function recoverOneStuckReadyBatch(options: {
     };
   }
 
-  const nextEmailAt =
-    job.subscriber.nextEmailAt && job.subscriber.nextEmailAt > now
-      ? job.subscriber.nextEmailAt
-      : new Date(now.getTime() + 3 * 24 * 60 * 60 * 1000);
+  // Keep abandoned batches on the normal Mon/Thu cadence — never skip the
+  // upcoming campaign by stamping an extra future slot.
+  const nextEmailAt = calculateNextEmailAt({
+    shopId: options.shopId,
+    shopifyCustomerGid: job.subscriber.shopifyCustomerGid,
+    intervalDays: options.intervalDays,
+    lastSuccessfulEmailAt: job.subscriber.lastSuccessfulEmailAt,
+    now,
+    staggerInitial: false,
+  });
 
   return abandonStuckReadyBatch({
     client: options.client,

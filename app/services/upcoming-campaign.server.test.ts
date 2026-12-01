@@ -65,6 +65,15 @@ describe("classifyUpcomingExclusion", () => {
     ).toBeNull();
   });
 
+  it("schedules same-day first-send stagger inside the campaign window", () => {
+    expect(
+      classifyUpcomingExclusion({
+        ...base,
+        nextEmailAt: new Date("2026-12-03T14:39:00.000Z"),
+      }),
+    ).toBeNull();
+  });
+
   it("excludes unresolved pending batches", () => {
     expect(
       classifyUpcomingExclusion({
@@ -74,7 +83,7 @@ describe("classifyUpcomingExclusion", () => {
     ).toBe("pending_batch");
   });
 
-  it("excludes not-yet-due nextEmailAt after campaign time", () => {
+  it("excludes nextEmailAt on or after the following campaign slot", () => {
     expect(
       classifyUpcomingExclusion({
         ...base,

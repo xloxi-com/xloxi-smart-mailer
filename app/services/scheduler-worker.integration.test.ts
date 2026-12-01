@@ -96,10 +96,10 @@ describe("scheduler (Flow request tagging)", () => {
     await prisma.$disconnect();
   });
 
-  it("builds deterministic Flow request idempotency keys", () => {
-    const at = new Date("2020-01-01T00:00:00.000Z");
+  it("builds deterministic campaign-slot Flow request idempotency keys", () => {
+    const at = new Date("2026-12-03T14:39:00.000Z");
     expect(buildScheduleIdempotencyKey(subscriberId, at)).toBe(
-      `flow-request:${subscriberId}:${at.toISOString()}`,
+      `flow-request:${subscriberId}:campaign:2026-12-03T14:00:00.000Z`,
     );
   });
 

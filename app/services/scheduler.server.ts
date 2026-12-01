@@ -81,11 +81,27 @@ export type SchedulerRunResult = {
   continueUrls: string[];
 };
 
+/**
+ * One idempotency key per subscriber per campaign slot (Mon/Thu 14:00 UTC).
+ * Prevents duplicate tagging within the same campaign while allowing the next
+ * Monday/Thursday slot to create a new request.
+ */
 export function buildScheduleIdempotencyKey(
   subscriberId: string,
-  nextEmailAt: Date,
+  campaignAt: Date,
 ): string {
-  return `flow-request:${subscriberId}:${nextEmailAt.toISOString()}`;
+  const slot = new Date(
+    Date.UTC(
+      campaignAt.getUTCFullYear(),
+      campaignAt.getUTCMonth(),
+      campaignAt.getUTCDate(),
+      14,
+      0,
+      0,
+      0,
+    ),
+  );
+  return `flow-request:${subscriberId}:campaign:${slot.toISOString()}`;
 }
 
 function intervalMs(intervalDays: number): number {

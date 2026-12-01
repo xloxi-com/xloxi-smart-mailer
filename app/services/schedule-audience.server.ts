@@ -1,9 +1,14 @@
 /**
  * Cursor-paginated due-audience queries for Mon/Thu scheduling.
  * Page size aligns with Shopify Flow Get customer data (100).
+ *
+ * Business rule: every eligible subscribed customer is due for each Mon/Thu
+ * 14:00 UTC campaign. Same-day stagger minutes stay inside the campaign window.
+ * Unresolved pendingBatchId rows are excluded (duplicate protection).
  */
 import { MarketingConsentState } from "../lib/prisma.server";
 import prisma from "../db.server";
+import { dueDeadlineUtc } from "./consent.server";
 
 export const SCHEDULE_PAGE_SIZE = 100;
 
@@ -26,16 +31,12 @@ export function scheduleDateUtc(now: Date = new Date()): string {
   return now.toISOString().slice(0, 10);
 }
 
-export async function countDueSubscribers(
-  shopId: string,
-  now: Date = new Date(),
-): Promise<number> {
-  return prisma.subscriber.count({
-    where: dueWhere(shopId, now),
-  });
-}
-
-function dueWhere(shopId: string, now: Date) {
+/**
+ * Inclusive due predicate for a scheduler/forecast instant.
+ * Uses campaign-window deadline on Mon/Thu so 14:xx stagger still counts.
+ */
+export function dueWhere(shopId: string, asOf: Date = new Date()) {
+  const deadline = dueDeadlineUtc(asOf);
   return {
     shopId,
     deletedAt: null,
@@ -44,8 +45,17 @@ function dueWhere(shopId: string, now: Date) {
     paused: false,
     marketingConsentState: MarketingConsentState.SUBSCRIBED,
     pendingBatchId: null,
-    OR: [{ nextEmailAt: null }, { nextEmailAt: { lte: now } }],
+    OR: [{ nextEmailAt: null }, { nextEmailAt: { lt: deadline } }],
   };
+}
+
+export async function countDueSubscribers(
+  shopId: string,
+  now: Date = new Date(),
+): Promise<number> {
+  return prisma.subscriber.count({
+    where: dueWhere(shopId, now),
+  });
 }
 
 /**
@@ -58,6 +68,7 @@ export async function fetchDueSubscriberPage(options: {
   cursor?: DueCursor | null;
 }): Promise<DueSubscriberRow[]> {
   const now = options.now ?? new Date();
+  const deadline = dueDeadlineUtc(now);
   const pageSize = Math.min(
     SCHEDULE_PAGE_SIZE,
     Math.max(1, options.pageSize ?? SCHEDULE_PAGE_SIZE),
@@ -75,7 +86,7 @@ export async function fetchDueSubscriberPage(options: {
         AND paused = false
         AND "marketingConsentState" = 'SUBSCRIBED'
         AND "pendingBatchId" IS NULL
-        AND ("nextEmailAt" IS NULL OR "nextEmailAt" <= ${now})
+        AND ("nextEmailAt" IS NULL OR "nextEmailAt" < ${deadline})
       ORDER BY "nextEmailAt" ASC NULLS FIRST, id ASC
       LIMIT ${pageSize}
     `;
@@ -83,7 +94,6 @@ export async function fetchDueSubscriberPage(options: {
 
   const cursorAt = cursor.nextEmailAt;
   if (cursorAt == null) {
-    // Still in NULLS FIRST null group, then all dated due rows.
     return prisma.$queryRaw<DueSubscriberRow[]>`
       SELECT id, "shopifyCustomerGid", "nextEmailAt"
       FROM "Subscriber"
@@ -94,7 +104,7 @@ export async function fetchDueSubscriberPage(options: {
         AND paused = false
         AND "marketingConsentState" = 'SUBSCRIBED'
         AND "pendingBatchId" IS NULL
-        AND ("nextEmailAt" IS NULL OR "nextEmailAt" <= ${now})
+        AND ("nextEmailAt" IS NULL OR "nextEmailAt" < ${deadline})
         AND (
           ("nextEmailAt" IS NULL AND id > ${cursor.id})
           OR ("nextEmailAt" IS NOT NULL)
@@ -115,7 +125,7 @@ export async function fetchDueSubscriberPage(options: {
       AND "marketingConsentState" = 'SUBSCRIBED'
       AND "pendingBatchId" IS NULL
       AND "nextEmailAt" IS NOT NULL
-      AND "nextEmailAt" <= ${now}
+      AND "nextEmailAt" < ${deadline}
       AND (
         ("nextEmailAt" > ${cursorAt})
         OR ("nextEmailAt" = ${cursorAt} AND id > ${cursor.id})

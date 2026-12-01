@@ -32,7 +32,12 @@ import {
   listCompletedSelectionTags,
   pickTagForHandle,
 } from "./flow-tags.server";
-import { calculateNextEmailAt } from "./consent.server";
+import {
+  calculateNextEmailAt,
+  campaignSlotStartUtc,
+  nextScheduledSlot,
+  SCHEDULE_HOUR_UTC,
+} from "./consent.server";
 import {
   commitSubjectHistoryAfterAck,
   selectNextEmailSubject,
@@ -373,12 +378,25 @@ export async function processCustomerFlowUpdate(options: {
     });
   }
 
+  // One reservation per subscriber per Mon/Thu campaign slot.
   // Include processedBatchId so a new batch is reserved after ack instead of
   // re-activating the terminal EmailJob via the same idempotency key.
-  const slotKey =
-    current.nextEmailAt?.toISOString() ??
-    (hasCompletedSend ? "retry" : "first");
-  const idempotencyKey = `flow:${current.id}:${slotKey}:${current.processedBatchId ?? "none"}`;
+  const campaignSlot =
+    campaignSlotStartUtc(now) ??
+    (current.nextEmailAt
+      ? campaignSlotStartUtc(current.nextEmailAt) ??
+        nextScheduledSlot({
+          after: new Date(current.nextEmailAt.getTime() - 1),
+          hourUtc: SCHEDULE_HOUR_UTC,
+          minuteUtc: 0,
+        })
+      : nextScheduledSlot({
+          after: now,
+          hourUtc: SCHEDULE_HOUR_UTC,
+          minuteUtc: 0,
+        }));
+  const slotKey = campaignSlot.toISOString();
+  const idempotencyKey = `flow:${current.id}:campaign:${slotKey}:${current.processedBatchId ?? "none"}`;
 
   const reserved = await reserveEmailBatch({
     shopId: options.shopId,

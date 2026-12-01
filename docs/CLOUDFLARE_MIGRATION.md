@@ -176,10 +176,11 @@ Recovery, after explicit merchant approval only:
 
 - Keep `EMAIL_SENDING_ENABLED=false`. Messaging stays on Workflow B. Leave Workflow A off so the app scheduler is the only tagger.
 - Audience = `stillEligibleNow` from the plan only.
-- Idempotency key stays `flow-request:{subscriberId}:{nextEmailAt}` (`@@unique([shopId, idempotencyKey])`).
-- After READY, set `nextEmailAt` to **2026-12-07T14:00:00.000Z** so recovered customers are not duplicated by the normal Thursday **2026-12-03 14:00 UTC** campaign.
+- Idempotency key is campaign-slot scoped (`flow-request:{subscriberId}:campaign:{slot}` / Flow `flow:{id}:campaign:{slot}:…`).
+- Recovered customers must remain due for the next Mon/Thu 14:00 UTC campaign (do **not** stamp `nextEmailAt` to skip Thursday 2026-12-03).
 - Do not reset `currentCycleNumber`, `subjectCycleNumber`, `ProductHistory`, or `SubjectHistory`.
 - Do not execute from a deploy. Wait for merchant approval.
+- Alignment (read/write schedules only, no sends): `npx tsx --env-file=.env scripts/align-dec3-campaign-next-email-at.mts`
 
 ## Prisma / Hyperdrive on Workers
 

@@ -89,6 +89,61 @@ export const SCHEDULE_WEEKDAYS_UTC = [1, 4] as const;
 export const SCHEDULE_HOUR_UTC = 14;
 
 /**
+ * Canonical Mon/Thu 14:00:00.000Z for the UTC calendar day of `day`.
+ * Returns null when that UTC day is not a campaign weekday.
+ */
+export function campaignSlotStartUtc(day: Date): Date | null {
+  const slot = new Date(
+    Date.UTC(
+      day.getUTCFullYear(),
+      day.getUTCMonth(),
+      day.getUTCDate(),
+      SCHEDULE_HOUR_UTC,
+      0,
+      0,
+      0,
+    ),
+  );
+  if (!(SCHEDULE_WEEKDAYS_UTC as readonly number[]).includes(slot.getUTCDay())) {
+    return null;
+  }
+  return slot;
+}
+
+/**
+ * Exclusive end of a campaign slot: the following Mon/Thu 14:00 UTC.
+ * Same-day first-send stagger (14:01–14:59) stays inside this window so every
+ * eligible subscriber is due for that Monday/Thursday campaign.
+ */
+export function campaignSlotEndExclusive(campaignAt: Date): Date {
+  return nextScheduledSlot({
+    after: campaignAt,
+    hourUtc: SCHEDULE_HOUR_UTC,
+    minuteUtc: 0,
+    skipSameUtcDay: true,
+  });
+}
+
+/**
+ * Due threshold used by the scheduler / upcoming forecast.
+ * On Mon/Thu: include everyone whose nextEmailAt is before the *next* campaign.
+ * Otherwise: classic overdue check against `asOf`.
+ */
+export function dueDeadlineUtc(asOf: Date = new Date()): Date {
+  const slot = campaignSlotStartUtc(asOf);
+  if (slot) return campaignSlotEndExclusive(slot);
+  return asOf;
+}
+
+export function isDueForCampaignSlot(
+  nextEmailAt: Date | null,
+  campaignAt: Date,
+): boolean {
+  if (nextEmailAt == null) return true;
+  return nextEmailAt.getTime() < campaignSlotEndExclusive(campaignAt).getTime();
+}
+
+/**
  * Stable stagger offset in minutes so initial sends are not simultaneous.
  * Kept within a few hours on the send day (not multi-day) so new subscribers
  * are not blocked for days before their first Flow request can run.

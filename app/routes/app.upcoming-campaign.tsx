@@ -150,9 +150,9 @@ export default function UpcomingCampaignPage() {
 
       <s-banner tone="info" heading="Read-only forecast">
         This page never sends email, creates batches, or changes subscriber
-        schedules. Audience is forecast as of the next Mon/Thu 14:00 UTC slot
-        using the same eligibility rules as the production scheduler (including
-        null nextEmailAt and excluding unresolved pending batches).
+        schedules. Every eligible subscribed customer is forecast for the next
+        Mon/Thu 14:00 UTC campaign (same-day stagger included). Unsubscribed,
+        suppressed, paused, and unresolved pending-batch customers are excluded.
       </s-banner>
 
       <s-section heading="Next campaign">
