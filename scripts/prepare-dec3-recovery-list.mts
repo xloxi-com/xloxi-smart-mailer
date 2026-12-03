@@ -86,10 +86,10 @@ const [
   prisma.$queryRaw<
     Array<{ usename: string | null; state: string | null; cnt: number }>
   >`
-    SELECT usename, state, COUNT(*)::int AS cnt
+    SELECT usename::text AS usename, state::text AS state, COUNT(*)::int AS cnt
     FROM pg_stat_activity
     WHERE datname = current_database()
-    GROUP BY usename, state
+    GROUP BY usename::text, state::text
     ORDER BY cnt DESC
   `.catch(() => []),
   prisma.scheduleRun.findUnique({
