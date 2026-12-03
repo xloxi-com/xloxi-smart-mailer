@@ -314,3 +314,55 @@ export async function ensureXloxiCustomerMetafieldDefinitions(
 
   return { created, existing, errors };
 }
+
+/**
+ * Keep Shopify `xloxi_mailer.next_selection_at` synchronized with PostgreSQL
+ * `Subscriber.nextEmailAt` without firing redundant mutations when already equal.
+ */
+export async function syncNextSelectionMetafieldIfStale(options: {
+  client: AdminGraphqlClient;
+  shop: string;
+  customerGid: string;
+  subscriberNextEmailAt: Date | null;
+  shopifyNextSelectionAt: string | null;
+}): Promise<{ synced: boolean }> {
+  const dbAt = options.subscriberNextEmailAt;
+  const rawShopify = options.shopifyNextSelectionAt?.trim() || null;
+  const parsedShopify = rawShopify ? new Date(rawShopify) : null;
+  const shopifyMs =
+    parsedShopify && !Number.isNaN(parsedShopify.getTime())
+      ? parsedShopify.getTime()
+      : null;
+
+  if (dbAt == null && rawShopify == null) {
+    return { synced: false };
+  }
+
+  if (dbAt != null && shopifyMs != null && Math.abs(dbAt.getTime() - shopifyMs) <= 1_000) {
+    return { synced: false };
+  }
+
+  if (dbAt == null) {
+    await deleteCustomerXloxiMetafields(
+      options.client,
+      options.shop,
+      options.customerGid,
+      [XLOXI_METAFIELD_KEYS.nextSelectionAt],
+    );
+    return { synced: true };
+  }
+
+  await setCustomerXloxiMetafields(
+    options.client,
+    options.shop,
+    options.customerGid,
+    [
+      {
+        key: XLOXI_METAFIELD_KEYS.nextSelectionAt,
+        type: "date_time",
+        value: dbAt.toISOString(),
+      },
+    ],
+  );
+  return { synced: true };
+}

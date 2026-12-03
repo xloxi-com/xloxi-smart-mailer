@@ -7,6 +7,7 @@ import {
 import { PrismaSessionStorage } from "@shopify/shopify-app-session-storage-prisma";
 import { getPrismaClient } from "./db.server";
 import { assertEnvReady, getShopifyAppEnv } from "./lib/env.server";
+import { getWorkerRequestScope } from "./lib/execution-context.server";
 
 type ShopifyApp = ReturnType<typeof shopifyApp>;
 
@@ -14,17 +15,14 @@ let shopifySingleton: ShopifyApp | null = null;
 
 /** Clear after a hung/canceled Worker request so session storage gets a fresh Prisma client. */
 export function resetShopifyApp(): void {
+  const scope = getWorkerRequestScope();
+  if (scope) {
+    scope.shopifyApp = undefined;
+  }
   shopifySingleton = null;
 }
 
-/**
- * Lazy init — Cloudflare Workers evaluate the module graph at isolate start
- * before `applyWorkerEnv` copies secrets from bindings onto process.env.
- * First request / job after env apply constructs the Shopify app.
- */
-function getShopify(): ShopifyApp {
-  if (shopifySingleton) return shopifySingleton;
-
+function createShopifyInstance(): ShopifyApp {
   const env =
     process.env.NODE_ENV === "production" &&
     process.env.SHOPIFY_APP_SKIP_ENV_VALIDATION !== "1"
@@ -35,14 +33,14 @@ function getShopify(): ShopifyApp {
    * Custom distribution (Partner Dashboard) maps to AppDistribution.SingleMerchant.
    * Offline tokens required for scheduled jobs via unauthenticated.admin(shop).
    */
-  shopifySingleton = shopifyApp({
+  return shopifyApp({
     apiKey: env.SHOPIFY_API_KEY,
     apiSecretKey: env.SHOPIFY_API_SECRET,
     apiVersion: ApiVersion.October26,
     scopes: env.SCOPES.split(",").map((s) => s.trim()).filter(Boolean),
     appUrl: env.SHOPIFY_APP_URL,
     authPathPrefix: "/auth",
-    // Real PrismaClient (not Proxy) — required by session storage + tagged queries.
+    // Real PrismaClient (not Proxy) — bound to this invocation's Prisma store.
     sessionStorage: new PrismaSessionStorage(getPrismaClient()),
     distribution: AppDistribution.SingleMerchant,
     // Token refresh during authenticate.admin has hung Workers Free isolates
@@ -54,7 +52,24 @@ function getShopify(): ShopifyApp {
       ? { customShopDomains: [env.SHOP_CUSTOM_DOMAIN] }
       : {}),
   });
+}
 
+/**
+ * Lazy init — scoped per Worker request via AsyncLocalStorage so concurrent
+ * requests on the same Cloudflare isolate never clobber a shared singleton or
+ * touch another request's disposed PrismaClient.
+ */
+function getShopify(): ShopifyApp {
+  const scope = getWorkerRequestScope();
+  if (scope) {
+    if (!scope.shopifyApp) {
+      scope.shopifyApp = createShopifyInstance();
+    }
+    return scope.shopifyApp as ShopifyApp;
+  }
+
+  if (shopifySingleton) return shopifySingleton;
+  shopifySingleton = createShopifyInstance();
   return shopifySingleton;
 }
 

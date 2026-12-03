@@ -3,9 +3,13 @@
  * Uses AsyncLocalStorage so concurrent Workers requests cannot clobber each other.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { CloudflareWorkerEnv } from "./cloudflare-env.server";
 
 export type WorkerRequestScope = {
   ctx: ExecutionContext;
+  env?: CloudflareWorkerEnv;
+  /** Request-scoped Shopify app instance so concurrent Worker requests never clobber a global singleton. */
+  shopifyApp?: unknown;
   /** Background tasks registered during this invocation (webhook drain, etc.). */
   background: Promise<unknown>[];
 };
@@ -27,6 +31,10 @@ export function getWorkerRequestScope(): WorkerRequestScope | undefined {
   return requestScope.getStore();
 }
 
+export function getWorkerEnv(): CloudflareWorkerEnv | undefined {
+  return requestScope.getStore()?.env;
+}
+
 /**
  * Run `fn` with an isolated ExecutionContext for this invocation.
  * Background work scheduled inside is tracked so callers can wait before
@@ -35,8 +43,9 @@ export function getWorkerRequestScope(): WorkerRequestScope | undefined {
 export function runWithWorkerRequest<T>(
   ctx: ExecutionContext,
   fn: () => Promise<T>,
+  env?: CloudflareWorkerEnv,
 ): Promise<T> {
-  const scope: WorkerRequestScope = { ctx, background: [] };
+  const scope: WorkerRequestScope = { ctx, env, background: [] };
   return requestScope.run(scope, fn);
 }
 

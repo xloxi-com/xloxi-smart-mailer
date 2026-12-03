@@ -21,13 +21,14 @@ import {
   SCHEDULER_CHAIN_DELAY_MS,
   SCHEDULER_MAX_CHAIN_WAIT_MS,
 } from "../services/scheduler.server";
+import { enqueueWebhookDrainTick } from "./webhook-queue.server";
 
 export type SchedulerQueueMessage = {
   type: "scheduler.tick";
   shopId?: string;
   attempt?: number;
   enqueuedAt: string;
-  reason?: "cron" | "continue" | "manual" | "soft_cap";
+  reason?: "cron" | "continue" | "manual" | "soft_cap" | "post_wave_reconcile";
 };
 
 const MAX_ATTEMPTS = 8;
@@ -128,7 +129,32 @@ export async function handleSchedulerQueueBatch(
         tagged: result.metrics.accepted,
         continue: result.continueUrls.length > 0,
         attempt,
+        reason: body.reason ?? "continue",
       });
+
+      // Ensure webhook consumer drains any resulting/retryable events.
+      if (env.WEBHOOK_QUEUE) {
+        await enqueueWebhookDrainTick(env.WEBHOOK_QUEUE, {
+          delaySeconds: 3,
+          reason: "scheduler_sweep",
+        }).catch(() => false);
+      }
+
+      // Schedule a single post-wave reconciliation pass 2 minutes after tagging
+      // finishes so any dropped customers/update webhook with stuck xloxi-request
+      // is reconciled within the live campaign window.
+      if (
+        result.metrics.accepted > 0 &&
+        result.continueUrls.length === 0 &&
+        body.reason !== "post_wave_reconcile"
+      ) {
+        await enqueueSchedulerTick(env, {
+          shopId: body.shopId,
+          attempt: 0,
+          reason: "post_wave_reconcile",
+          delayMs: 120_000,
+        }).catch(() => undefined);
+      }
 
       msg.ack();
     } catch (error) {

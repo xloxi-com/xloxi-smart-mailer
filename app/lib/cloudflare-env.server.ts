@@ -6,6 +6,7 @@
 export type CloudflareWorkerEnv = {
   HYPERDRIVE?: { connectionString: string };
   SCHEDULER_QUEUE?: Queue;
+  WEBHOOK_QUEUE?: Queue;
   // Secrets / vars (string bindings)
   DATABASE_URL?: string;
   DIRECT_URL?: string;

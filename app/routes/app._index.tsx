@@ -59,6 +59,13 @@ export default function DashboardPage() {
       >
         Upcoming campaign
       </s-button>
+      <s-button
+        slot="secondary-actions"
+        href="/app/campaign-report"
+        variant="secondary"
+      >
+        Campaign report
+      </s-button>
       <s-button slot="secondary-actions" href="/app/flow" variant="secondary">
         Flow integration
       </s-button>

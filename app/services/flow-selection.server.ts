@@ -20,6 +20,7 @@ import { reserveEmailBatch } from "./email-reservation.server";
 import {
   fetchCustomerFlowSnapshot,
   setCustomerXloxiMetafields,
+  syncNextSelectionMetafieldIfStale,
   tagsAdd,
   tagsRemove,
 } from "./customer-tags-metafields.server";
@@ -266,6 +267,28 @@ export async function processCustomerFlowUpdate(options: {
   }
 
   if (!hasRequestTag(snapshot.tags)) {
+    // Keep Shopify next_selection_at aligned if DB schedule was updated out-of-band.
+    const latestSub =
+      reconciled != null
+        ? await prisma.subscriber.findUnique({
+            where: { id: subscriber.id },
+            select: { nextEmailAt: true },
+          })
+        : subscriber;
+    if (latestSub) {
+      await syncNextSelectionMetafieldIfStale({
+        client: options.client,
+        shop: options.shopDomain,
+        customerGid: options.customerGid,
+        subscriberNextEmailAt: latestSub.nextEmailAt,
+        shopifyNextSelectionAt: snapshot.metafields.nextSelectionAt,
+      }).catch((error) => {
+        logger.warn("flow_next_selection_sync_failed", {
+          shop: options.shopDomain,
+          name: error instanceof Error ? error.name : "unknown",
+        });
+      });
+    }
     return { status: "skipped", reason: "no_request_tag" };
   }
 
@@ -354,6 +377,13 @@ export async function processCustomerFlowUpdate(options: {
    * create duplicate batches after acknowledgement.
    */
   if (notDue && hasCompletedSend && !options.forceProcess) {
+    await syncNextSelectionMetafieldIfStale({
+      client: options.client,
+      shop: options.shopDomain,
+      customerGid: options.customerGid,
+      subscriberNextEmailAt: current.nextEmailAt,
+      shopifyNextSelectionAt: liveSnapshot.metafields.nextSelectionAt,
+    }).catch(() => undefined);
     await removeRequestTag(
       options.client,
       options.shopDomain,
@@ -531,6 +561,7 @@ export async function processCustomerFlowUpdate(options: {
     };
   }
 
+  let readyTagAdded = false;
   try {
     let selectedSubjectFlowKey: string | null = job.selectedSubjectFlowKey;
     let selectedSubjectLine: string | null = job.selectedSubjectLine;
@@ -664,6 +695,7 @@ export async function processCustomerFlowUpdate(options: {
       options.customerGid,
       [XLOXI_TAG_READY],
     );
+    readyTagAdded = true;
     await removeRequestTag(
       options.client,
       options.shopDomain,
@@ -707,17 +739,59 @@ export async function processCustomerFlowUpdate(options: {
   } catch (error) {
     const reason =
       error instanceof Error ? error.message : "flow_selection_failed";
-    await prisma.emailJob.update({
-      where: { id: job.id },
-      data: {
-        flowStatus: FlowBatchStatus.FAILED,
-        lastErrorCode: "flow_selection_failed",
-        lastErrorMessage: reason.slice(0, 500),
-        status: EmailJobStatus.FAILED,
-        completedAt: new Date(),
-      },
-    });
-    // Leave xloxi-request for a safe retry on the next customers/update.
+    if (!readyTagAdded) {
+      // xloxi-ready was never added: roll back uncommitted ProductHistory +
+      // pendingBatchId so a retry selects cleanly without burning cycle items
+      // or stranding the subscriber on a failed pre-ready reservation.
+      await prisma.$transaction([
+        prisma.productHistory.deleteMany({
+          where: { emailJobId: job.id },
+        }),
+        prisma.emailJob.update({
+          where: { id: job.id },
+          data: {
+            flowStatus: FlowBatchStatus.FAILED,
+            lastErrorCode: "flow_selection_failed",
+            lastErrorMessage: reason.slice(0, 500),
+            status: EmailJobStatus.FAILED,
+            completedAt: new Date(),
+          },
+        }),
+        prisma.subscriber.updateMany({
+          where: { id: current.id, pendingBatchId: job.id },
+          data: { pendingBatchId: null },
+        }),
+      ]);
+    } else {
+      // xloxi-ready WAS added before a trailing DB/tag error: Flow Workflow B
+      // may already have fired! Preserve READY status + ProductHistory so we
+      // NEVER blindly resend or lose delivery-uncertain tracking.
+      await prisma.emailJob.update({
+        where: { id: job.id },
+        data: {
+          flowStatus: FlowBatchStatus.READY,
+          flowReadyAt: new Date(),
+          lastErrorCode: "post_ready_cleanup_warning",
+          lastErrorMessage: reason.slice(0, 500),
+        },
+      });
+      await prisma.subscriber.update({
+        where: { id: current.id },
+        data: { pendingBatchId: job.id },
+      });
+      logger.warn("flow_selection_post_ready_warning", {
+        shop: options.shopDomain,
+        batchId: job.id,
+        reason,
+      });
+      return {
+        status: "ready",
+        batchId: job.id,
+        productCount: job.products.length,
+        reused,
+      };
+    }
+    // Leave xloxi-request for a safe retry on the next customers/update / drain.
     logger.error("flow_selection_failed", {
       shop: options.shopDomain,
       batchId: job.id,

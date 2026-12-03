@@ -385,6 +385,32 @@ async function processEventBody(event: WebhookEvent): Promise<void> {
   await markWebhookSkipped(event.id, `unhandled_topic:${event.topic}`);
 }
 
+export async function processClaimedWebhookEvent(
+  claimed: WebhookEvent,
+): Promise<{ status: string }> {
+  try {
+    await processEventBody(claimed);
+    // processEventBody may have already marked SKIPPED
+    const current = await prisma.webhookEvent.findUnique({
+      where: { id: claimed.id },
+    });
+    if (current?.status === "PROCESSING") {
+      await markWebhookSucceeded(claimed.id);
+    }
+    return { status: current?.status === "SKIPPED" ? "skipped" : "succeeded" };
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      error.message === "shop_uninstalled_skip_sync"
+    ) {
+      await markWebhookSkipped(claimed.id, "shop_uninstalled");
+      return { status: "skipped" };
+    }
+    await markWebhookFailed(claimed.id, error);
+    return { status: "failed" };
+  }
+}
+
 export async function processWebhookEventById(
   eventId: string,
   leaseOwner = "webhook-worker",
@@ -393,28 +419,7 @@ export async function processWebhookEventById(
   if (!claimed) {
     return { status: "not_claimable" };
   }
-
-  try {
-    await processEventBody(claimed);
-    // processEventBody may have already marked SKIPPED
-    const current = await prisma.webhookEvent.findUnique({
-      where: { id: eventId },
-    });
-    if (current?.status === "PROCESSING") {
-      await markWebhookSucceeded(eventId);
-    }
-    return { status: current?.status === "SKIPPED" ? "skipped" : "succeeded" };
-  } catch (error) {
-    if (
-      error instanceof Error &&
-      error.message === "shop_uninstalled_skip_sync"
-    ) {
-      await markWebhookSkipped(eventId, "shop_uninstalled");
-      return { status: "skipped" };
-    }
-    await markWebhookFailed(eventId, error);
-    return { status: "failed" };
-  }
+  return processClaimedWebhookEvent(claimed);
 }
 
 export async function processDueWebhookEvents(options?: {

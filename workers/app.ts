@@ -1,9 +1,11 @@
 /**
- * Cloudflare Workers entry — React Router SSR + Cron + Queues.
+ * Cloudflare Workers entry — React Router SSR + Cron + Queues (Scheduler, Webhooks & DLQs).
  * Production Worker: xloxi-smart-mailer (Free Plan).
  *
- * Each invocation gets an AsyncLocalStorage Prisma client (max:1) and must not
- * clear ExecutionContext before waitUntil background work finishes.
+ * - HTTP `fetch` returns immediately (webhook HTTP 200 < 200ms) while background
+ *   cleanup settles inside `ctx.waitUntil(...)`.
+ * - `queue` and `scheduled` await full background completion before disposing
+ *   the request-scoped Prisma client (`max: 1` per invocation over Hyperdrive).
  */
 import { createRequestHandler } from "react-router";
 import {
@@ -25,6 +27,11 @@ import {
   handleSchedulerCron,
   type SchedulerQueueMessage,
 } from "../app/jobs/scheduler-queue.server";
+import {
+  handleDeadLetterQueueBatch,
+  handleWebhookQueueBatch,
+  type WebhookQueueMessage,
+} from "../app/jobs/webhook-queue.server";
 
 declare module "react-router" {
   interface AppLoadContext {
@@ -41,40 +48,91 @@ const requestHandler = createRequestHandler(
   import.meta.env.MODE,
 );
 
-async function settleInvocation(ctx: ExecutionContext): Promise<void> {
+/**
+ * Settle background promises inside `ctx.waitUntil` without delaying the HTTP
+ * response (critical so Shopify webhooks return HTTP 200 well under 5 seconds).
+ */
+function settleHttpInvocation(ctx: ExecutionContext): void {
+  ctx.waitUntil(
+    (async () => {
+      try {
+        await waitForRequestBackground();
+      } finally {
+        const store = takeRequestPrismaStore();
+        resetShopifyApp();
+        if (store) {
+          await disposePrismaStore(store);
+        }
+      }
+    })(),
+  );
+}
+
+/**
+ * Blocking settlement for Cron and Queue consumers so messages are only acked
+ * after all work and Prisma pool disposal have completed.
+ */
+async function settleWorkerInvocation(ctx: ExecutionContext): Promise<void> {
   try {
     await waitForRequestBackground();
   } finally {
     const store = takeRequestPrismaStore();
     resetShopifyApp();
     if (store) {
-      ctx.waitUntil(disposePrismaStore(store));
+      const disposePromise = disposePrismaStore(store);
+      ctx.waitUntil(disposePromise);
+      await disposePromise;
     }
   }
 }
 
-function runInvocation<T>(
+function runHttpInvocation<T>(
   ctx: ExecutionContext,
+  env: CloudflareWorkerEnv,
   fn: () => Promise<T>,
 ): Promise<T> {
-  return runWithWorkerRequest(ctx, () =>
-    runWithRequestPrisma(async () => {
-      // Fresh Shopify app so session storage binds to this request's Prisma.
-      resetShopifyApp();
-      try {
-        return await fn();
-      } finally {
-        await settleInvocation(ctx);
-      }
-    }),
+  return runWithWorkerRequest(
+    ctx,
+    () =>
+      runWithRequestPrisma(async () => {
+        resetShopifyApp();
+        try {
+          return await fn();
+        } finally {
+          settleHttpInvocation(ctx);
+        }
+      }),
+    env,
   );
 }
+
+function runWorkerInvocation<T>(
+  ctx: ExecutionContext,
+  env: CloudflareWorkerEnv,
+  fn: () => Promise<T>,
+): Promise<T> {
+  return runWithWorkerRequest(
+    ctx,
+    () =>
+      runWithRequestPrisma(async () => {
+        resetShopifyApp();
+        try {
+          return await fn();
+        } finally {
+          await settleWorkerInvocation(ctx);
+        }
+      }),
+    env,
+  );
+}
+
+type AnyQueueMessage = SchedulerQueueMessage | WebhookQueueMessage | unknown;
 
 export default {
   async fetch(request, env, ctx) {
     applyWorkerEnv(env);
     try {
-      return await runInvocation(ctx, () =>
+      return await runHttpInvocation(ctx, env, () =>
         requestHandler(request, {
           cloudflare: { env, ctx },
         }),
@@ -95,9 +153,8 @@ export default {
    */
   async scheduled(controller, env, ctx) {
     applyWorkerEnv(env);
-    // Keep ALS + ctx alive for the full cron body (not cleared early).
     ctx.waitUntil(
-      runInvocation(ctx, async () => {
+      runWorkerInvocation(ctx, env, async () => {
         await handleSchedulerCron(env, {
           cron: controller.cron,
           scheduledTime: controller.scheduledTime,
@@ -108,12 +165,24 @@ export default {
 
   async queue(batch, env, ctx) {
     applyWorkerEnv(env);
-    await runInvocation(ctx, () =>
-      handleSchedulerQueueBatch(
+    await runWorkerInvocation(ctx, env, async () => {
+      const queueName = batch.queue.toLowerCase();
+      if (queueName.endsWith("-dlq")) {
+        await handleDeadLetterQueueBatch(batch);
+        return;
+      }
+      if (queueName.includes("webhook")) {
+        await handleWebhookQueueBatch(
+          batch as MessageBatch<WebhookQueueMessage>,
+          env,
+        );
+        return;
+      }
+      await handleSchedulerQueueBatch(
         batch as MessageBatch<SchedulerQueueMessage>,
         env,
         ctx,
-      ),
-    );
+      );
+    });
   },
-} satisfies ExportedHandler<CloudflareWorkerEnv, SchedulerQueueMessage>;
+} satisfies ExportedHandler<CloudflareWorkerEnv, AnyQueueMessage>;

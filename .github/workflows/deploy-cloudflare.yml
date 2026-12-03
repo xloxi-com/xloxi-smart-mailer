@@ -66,17 +66,31 @@ jobs:
           SHOPIFY_APP_URL: https://xloxi-smart-mailer.nirojannirojan68.workers.dev
           SHOPIFY_APP_SKIP_ENV_VALIDATION: "1"
 
-      - name: Assert Monday/Thursday cron in build output
+      - name: Assert Monday/Thursday cron and Queue bindings in build output
         run: |
           set -euo pipefail
           node -e "
             const fs = require('fs');
             const cfg = JSON.parse(fs.readFileSync('./build/server/wrangler.json','utf8'));
             const crons = cfg.triggers?.crons || [];
-            console.log(JSON.stringify({ crons, account_id: cfg.account_id }, null, 2));
+            const producers = (cfg.queues?.producers || []).map((p) => p.binding);
+            const consumers = (cfg.queues?.consumers || []).map((c) => c.queue);
+            console.log(JSON.stringify({ crons, producers, consumers, account_id: cfg.account_id }, null, 2));
             if (!crons.includes('0 14 * * MON,THU')) {
               console.error('expected cron 0 14 * * MON,THU, got', crons);
               process.exit(1);
+            }
+            for (const b of ['SCHEDULER_QUEUE', 'WEBHOOK_QUEUE']) {
+              if (!producers.includes(b)) {
+                console.error('missing queue producer binding:', b);
+                process.exit(1);
+              }
+            }
+            for (const q of ['xloxi-smart-mailer-scheduler', 'xloxi-smart-mailer-webhooks', 'xloxi-smart-mailer-webhooks-dlq']) {
+              if (!consumers.includes(q)) {
+                console.error('missing queue consumer:', q);
+                process.exit(1);
+              }
             }
           "
 

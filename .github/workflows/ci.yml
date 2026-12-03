@@ -113,8 +113,13 @@ jobs:
           app/templates
           app/domain
           app/shopify
+          app/jobs/cloudflare-cron.test.ts
+          app/jobs/webhook-topic.server.test.ts
           app/services/scheduler-scale.server.test.ts
           app/services/selection-preview.server.test.ts
+          app/services/schedule-audience.server.test.ts
+          app/services/upcoming-campaign.server.test.ts
+          app/services/reliability-cloudflare.server.test.ts
           --reporter=default
         env:
           UNSUBSCRIBE_SIGNING_SECRET: ci-unsub-secret

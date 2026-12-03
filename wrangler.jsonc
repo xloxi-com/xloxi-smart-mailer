@@ -23,6 +23,10 @@
       {
         "binding": "SCHEDULER_QUEUE",
         "queue": "xloxi-smart-mailer-scheduler"
+      },
+      {
+        "binding": "WEBHOOK_QUEUE",
+        "queue": "xloxi-smart-mailer-webhooks"
       }
     ],
     "consumers": [
@@ -30,8 +34,32 @@
         "queue": "xloxi-smart-mailer-scheduler",
         "max_batch_size": 1,
         "max_batch_timeout": 5,
+        "max_concurrency": 1,
         "max_retries": 5,
         "dead_letter_queue": "xloxi-smart-mailer-scheduler-dlq"
+      },
+      {
+        "queue": "xloxi-smart-mailer-webhooks",
+        "max_batch_size": 10,
+        "max_batch_timeout": 1,
+        "max_concurrency": 2,
+        "max_retries": 5,
+        "retry_delay": 15,
+        "dead_letter_queue": "xloxi-smart-mailer-webhooks-dlq"
+      },
+      {
+        "queue": "xloxi-smart-mailer-webhooks-dlq",
+        "max_batch_size": 10,
+        "max_batch_timeout": 5,
+        "max_concurrency": 1,
+        "max_retries": 2
+      },
+      {
+        "queue": "xloxi-smart-mailer-scheduler-dlq",
+        "max_batch_size": 5,
+        "max_batch_timeout": 5,
+        "max_concurrency": 1,
+        "max_retries": 2
       }
     ]
   },

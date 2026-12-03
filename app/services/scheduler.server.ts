@@ -40,17 +40,22 @@ import {
   isSmokeTestActive,
 } from "./scheduler-smoke.server";
 import { XLOXI_TAG_REQUEST } from "./flow-tags.server";
+import { countActiveWebhookBacklog } from "./webhook-events.server";
 import type { AdminGraphqlClient } from "../shopify/admin-graphql.server";
 
 export const DEFAULT_INTERVAL_HOURS = 72;
 export const SCHEDULER_TICK_MINUTES = 5;
 /** Stay under Free Worker CPU budget while still paging 100 (I/O wait excluded). */
 export const SCHEDULER_TICK_BUDGET_MS = 8_000;
-export const SCHEDULER_TAG_CONCURRENCY = 5;
-export const SCHEDULER_CHAIN_DELAY_MS = 750;
+/** Controlled tag concurrency prevents Shopify webhook bursts + DB pool saturation. */
+export const SCHEDULER_TAG_CONCURRENCY = 3;
+export const SCHEDULER_CHAIN_DELAY_MS = 1_500;
 /** Cap delayed queue / HTTP resume (CF Queues max delay is 12h). */
 export const SCHEDULER_MAX_CHAIN_WAIT_MS = 280_000;
 export const SCHEDULER_SOFT_CAP_RESUME_MS = 60 * 60 * 1000;
+/** Pause tagging when active PENDING/PROCESSING webhook backlog reaches this threshold. */
+export const SCHEDULER_WEBHOOK_BACKPRESSURE_LIMIT = 120;
+export const SCHEDULER_WEBHOOK_BACKPRESSURE_DELAY_MS = 15_000;
 
 export type TagRequestFn = (row: DueSubscriberRow) => Promise<void>;
 
@@ -193,6 +198,8 @@ async function resumeScheduleRun(
   const resumingSoftCap =
     existing.lastError === "soft_hourly_cap" ||
     existing.lastError === "shopify_rate_limited";
+  const preservedWaveBaseline =
+    parseWaveBaseline(existing.lastError) != null ? existing.lastError : null;
 
   return prisma.scheduleRun.update({
     where: { id: existing.id },
@@ -205,10 +212,10 @@ async function resumeScheduleRun(
         ? options.now
         : (existing.startedAt ?? options.now),
       nextAttemptAt: null,
-      // Preserve wave baseline so soft hour counts only this wave's tags.
+      // Preserve wave baseline across soft-cap and backpressure resumes.
       lastError: resumingSoftCap
         ? `${WAVE_BASELINE_PREFIX}${existing.queued}`
-        : null,
+        : preservedWaveBaseline,
       completedAt: null,
     },
   });
@@ -548,6 +555,7 @@ async function scheduleShop(options: {
   tagRequest?: TagRequestFn;
   budgetMs?: number;
   dryRun?: boolean;
+  webhookBackpressureLimit?: number;
 }): Promise<SchedulerShopResult> {
   const smoke = isSmokeTestActive(options.now);
   if (smoke) {
@@ -655,6 +663,46 @@ async function scheduleShop(options: {
     result.deferred = 0;
     result.status = run.status;
     return result;
+  }
+
+  // Webhook queue backpressure: pause next 100-tag wave while consumer drains backlog.
+  const applyBackpressure =
+    !options.dryRun || options.webhookBackpressureLimit != null;
+  if (applyBackpressure) {
+    const bpLimit =
+      options.webhookBackpressureLimit ?? SCHEDULER_WEBHOOK_BACKPRESSURE_LIMIT;
+    const activeWebhooks = await countActiveWebhookBacklog(
+      options.shop.id,
+      options.now,
+    );
+    if (activeWebhooks >= bpLimit) {
+      const nextAttemptAt = new Date(
+        options.now.getTime() + SCHEDULER_WEBHOOK_BACKPRESSURE_DELAY_MS,
+      );
+      const preservedBaseline =
+        parseWaveBaseline(run.lastError) != null ? run.lastError : "webhook_backpressure";
+      run = await prisma.scheduleRun.update({
+        where: { id: run.id },
+        data: {
+          status: ScheduleRunStatus.DEFERRED,
+          nextAttemptAt,
+          lastError: preservedBaseline,
+          deferred: dueBeforePage,
+        },
+      });
+      result.hasMore = true;
+      result.deferred = run.deferred;
+      result.skippedLimit = run.deferred;
+      result.status = run.status;
+      result.continueDelayMs = continueDelayUntil(nextAttemptAt, options.now);
+      logger.info("scheduler_webhook_backpressure_deferred", {
+        shop: options.shop.shopDomain,
+        activeWebhooks,
+        limit: bpLimit,
+        nextAttemptAt: nextAttemptAt.toISOString(),
+      });
+      return result;
+    }
   }
 
   const throttle = await softThrottleRemaining({
@@ -870,6 +918,7 @@ export async function runEmailScheduler(options?: {
   budgetMs?: number;
   dryRun?: boolean;
   requestUrl?: string;
+  webhookBackpressureLimit?: number;
   /** Cloudflare Queues durable continuation (preferred over HTTP self-chain). */
   enqueueContinuation?: (delayMs: number) => Promise<void>;
 }): Promise<SchedulerRunResult> {
@@ -906,7 +955,7 @@ export async function runEmailScheduler(options?: {
       }
       anyLocked = true;
       try {
-        // Re-pulse aged READY batches so Workflow B can ack without a new selection.
+        // Reconcile aged READY batches AND live-window stuck xloxi-request tags safely.
         if (!options?.dryRun && shop.automationSettings?.automationEnabled) {
           try {
             const { getOfflineAdmin } = await import(
@@ -914,6 +963,9 @@ export async function runEmailScheduler(options?: {
             );
             const { recoverStuckReadyBatches } = await import(
               "./stuck-ready-recovery.server"
+            );
+            const { reconcileStuckRequestSubscribers } = await import(
+              "./stuck-request-recovery.server"
             );
             const { admin } = await getOfflineAdmin(shop.shopDomain);
             await recoverStuckReadyBatches({
@@ -923,6 +975,19 @@ export async function runEmailScheduler(options?: {
               intervalDays: shop.automationSettings.intervalDays ?? 3,
               now,
               limit: 10,
+            });
+            await reconcileStuckRequestSubscribers({
+              client: admin,
+              shopDomain: shop.shopDomain,
+              shopId: shop.id,
+              intervalDays: shop.automationSettings.intervalDays ?? 3,
+              productsPerEmail: shop.automationSettings.productsPerEmail ?? 4,
+              inStockOnly: shop.automationSettings.inStockOnly !== false,
+              automationEnabled: shop.automationSettings.automationEnabled,
+              testMode: shop.automationSettings.testMode !== false,
+              now,
+              limit: 10,
+              merchantApprovedRecovery: false,
             });
           } catch (error) {
             logger.warn("stuck_ready_recovery_tick_failed", {
@@ -938,6 +1003,7 @@ export async function runEmailScheduler(options?: {
           tagRequest: options?.tagRequest,
           budgetMs: options?.budgetMs,
           dryRun: options?.dryRun,
+          webhookBackpressureLimit: options?.webhookBackpressureLimit,
         });
         shops.push(shopResult);
         metrics.processed += shopResult.dueFound;
