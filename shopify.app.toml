@@ -81,3 +81,12 @@ redirect_urls = [
 
 [build]
 automatically_update_urls_on_dev = true
+
+# Storefront Network Access Declaration (required Dec 8, 2026 for apps with
+# theme extensions / script tags / app proxy / write_themes / write_open_pixels).
+# This Admin+Flow custom app has no storefront surface and makes no external
+# online-store network requests, so declare an empty allowed_sources list.
+# Do NOT list Cloudflare Workers, Supabase, Hyperdrive, or Admin-only CDN hosts.
+# Ref: https://shopify.dev/docs/apps/build/security/storefront/declare-network-access
+[network_access]
+allowed_sources = []
